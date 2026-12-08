@@ -1,7 +1,9 @@
 package com.example
 
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -14,6 +16,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.lifecycleScope
+import com.example.service.ListeningState
 import com.example.service.ListeningStateManager
 import com.example.ui.AppDestination
 import com.example.ui.DoubtSenseApp
@@ -21,6 +24,7 @@ import com.example.ui.theme.MyApplicationTheme
 import com.example.util.AppPreferencesManager
 import com.example.util.ExportReminderManager
 import com.example.util.NotificationHelper
+import com.example.util.VoiceTargetSection
 import com.example.util.configureAppCheck
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -33,6 +37,11 @@ class MainActivity : ComponentActivity() {
         const val ACTION_SHORTCUT_VIEW_HISTORY = "VIEW_HISTORY"
         const val ACTION_SHORTCUT_OPEN_SETTINGS = "OPEN_SETTINGS"
         const val EXTRA_AUTO_START_VOICE = "extra_auto_start_voice"
+        const val EXTRA_WAKE_WORD_TRIGGERED = "extra_wake_word_triggered"
+        const val EXTRA_WAKE_NICKNAME = "extra_wake_nickname"
+        const val EXTRA_WAKE_INLINE_QUERY = "extra_wake_inline_query"
+        const val EXTRA_WAKE_TARGET_SECTION = "extra_wake_target_section"
+        const val EXTRA_WAKE_FROM_LOCKED = "extra_wake_from_locked"
     }
 
     private var targetDoubtId by mutableStateOf<Long?>(null)
@@ -40,6 +49,8 @@ class MainActivity : ComponentActivity() {
     private var shortcutDestination by mutableStateOf<AppDestination?>(null)
     private var shortcutTrigger by mutableIntStateOf(0)
     private var autoStartVoiceTrigger by mutableIntStateOf(0)
+    private var wakeWordTrigger by mutableIntStateOf(0)
+    private var wakeTargetDestination by mutableStateOf<AppDestination?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -62,7 +73,7 @@ class MainActivity : ComponentActivity() {
             ExportReminderManager.checkAndNotifyIfDue(applicationContext)
         }
 
-        // STEP 3: Handle notification click & app shortcut / widget launch extras
+        // STEP 3: Handle notification click & app shortcut / widget / wake launch extras
         extractLaunchExtrasFromIntent(intent)
 
         enableEdgeToEdge()
@@ -76,7 +87,9 @@ class MainActivity : ComponentActivity() {
                         openHistoryTrigger = openHistoryTrigger,
                         initialDestination = shortcutDestination,
                         shortcutTrigger = shortcutTrigger,
-                        autoStartVoiceTrigger = autoStartVoiceTrigger
+                        autoStartVoiceTrigger = autoStartVoiceTrigger,
+                        wakeWordTrigger = wakeWordTrigger,
+                        wakeTargetDestination = wakeTargetDestination
                     )
                 }
             }
@@ -87,6 +100,28 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         extractLaunchExtrasFromIntent(intent)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun applyLockScreenVisibility(allowWhenLocked: Boolean, turnScreenOnNow: Boolean) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(allowWhenLocked)
+            setTurnScreenOn(turnScreenOnNow)
+        } else {
+            if (allowWhenLocked) {
+                window.addFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED)
+            } else {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED)
+            }
+            if (turnScreenOnNow) {
+                window.addFlags(WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON)
+            } else {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON)
+            }
+        }
+        if (turnScreenOnNow) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
     }
 
     private fun extractLaunchExtrasFromIntent(intent: Intent?) {
@@ -119,6 +154,39 @@ class MainActivity : ComponentActivity() {
             shortcutTrigger++
             autoStartVoiceTrigger++
         }
+        val isWakeTriggered = intent?.getBooleanExtra(EXTRA_WAKE_WORD_TRIGGERED, false) == true ||
+            intent?.action == Intent.ACTION_ASSIST
+        if (isWakeTriggered) {
+            val sectionRaw = intent?.getStringExtra(EXTRA_WAKE_TARGET_SECTION)
+            val targetSection = sectionRaw?.let { raw ->
+                runCatching { VoiceTargetSection.valueOf(raw) }.getOrNull()
+            } ?: AppPreferencesManager.preferredVoiceSection.value
+            val dest = if (targetSection == VoiceTargetSection.ANSWERS) {
+                AppDestination.ANSWER_ENGINE
+            } else {
+                AppDestination.CONVERSATION
+            }
+            wakeTargetDestination = dest
+            shortcutDestination = dest
+            shortcutTrigger++
+            wakeWordTrigger++
+            if (intent?.action == Intent.ACTION_ASSIST && intent.getBooleanExtra(EXTRA_WAKE_WORD_TRIGGERED, false).not()) {
+                val nick = intent.getStringExtra(EXTRA_WAKE_NICKNAME).orEmpty().ifBlank { AppPreferencesManager.wakeNickname.value }
+                val inline = intent.getStringExtra(EXTRA_WAKE_INLINE_QUERY).orEmpty()
+                ListeningStateManager.handleWakeLaunchInApp(this, inline, nick, targetSection)
+            }
+        }
+
+        val lockScreenAllowed = AppPreferencesManager.lockScreenAccessEnabled.value
+        val hasActiveLockMicOrWake = AppPreferencesManager.wakeWordEnabled.value ||
+            ListeningStateManager.answerMicActive.value ||
+            ListeningStateManager.listeningState.value != ListeningState.IDLE ||
+            isWakeTriggered
+        val fromLocked = intent?.getBooleanExtra(EXTRA_WAKE_FROM_LOCKED, false) == true
+        applyLockScreenVisibility(
+            allowWhenLocked = lockScreenAllowed && hasActiveLockMicOrWake,
+            turnScreenOnNow = lockScreenAllowed && (isWakeTriggered || fromLocked)
+        )
     }
 
     override fun onDestroy() {

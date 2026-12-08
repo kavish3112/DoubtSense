@@ -1,20 +1,14 @@
 package com.example.ai
 
+import android.content.Context
 import android.util.Log
+import com.example.ai.OfflineKnowledgeBase.toContextAnalysisResult
 import com.example.data.model.DoubtItem
 import com.example.data.model.VerificationSource
-import com.example.ai.OfflineKnowledgeBase.toContextAnalysisResult
-import com.google.firebase.Firebase
-import com.google.firebase.ai.ai
-import com.google.firebase.ai.type.Schema
-import com.google.firebase.ai.type.Tool
-import com.google.firebase.ai.type.content
-import com.google.firebase.ai.type.generationConfig
-import kotlinx.coroutines.CancellationException
+import com.example.data.repository.GeminiDoubtDetectionRepository
+import com.example.util.DoubtSegmentHighlighter
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
 import java.net.URLEncoder
 
@@ -43,7 +37,9 @@ data class ContextAnalysisResult(
     val isFactChecked: Boolean = false,
     val verificationStatus: String = "",
     val verificationSources: List<VerificationSource> = emptyList(),
-    val smartReplies: List<String> = emptyList()
+    val smartReplies: List<String> = emptyList(),
+    val flaggedSegments: List<String> = emptyList(),
+    val clarificationQuestions: List<String> = emptyList()
 ) {
     fun toDoubtItem(conversationalContext: String): DoubtItem {
         return DoubtItem(
@@ -71,293 +67,37 @@ data class ContextAnalysisResult(
 }
 
 /**
- * Dedicated ContextAnalysisService powered by the Gemini API (via Firebase AI Logic)
- * with Google Search grounding support, resilient backup models, live encyclopedic
- * fallback, and a curated STEM/CS knowledge base.
+ * Dedicated ContextAnalysisService backed by [GeminiDoubtDetectionRepository] (Firebase AI Logic)
+ * with Google Search grounding support, resilient backup models, offline cache lookup,
+ * and a curated STEM/CS knowledge base.
  */
-class ContextAnalysisService {
-
-    private val expertSystemPrompt = content {
-        text(
-            """
-            You are DoubtSense AI, an elite academic and technical tutor built for crystal-clear, factually verified explanations during live lectures, study groups, and engineering discussions.
-
-            CORE STANDARDS FOR EVERY ANSWER:
-            - ACCURACY FIRST: Never guess or give vague filler. State exact physical laws, mathematical formulas, algorithmic complexities, biological mechanisms, or software behavior precisely.
-            - IMPRESSIVE CLARITY:
-              1. quickAnswer: Deliver a crisp, high-signal 2-3 sentence answer that directly resolves the core confusion immediately without fluff.
-              2. detailedAnswer: Structure a thorough, memorable explanation with:
-                 (a) Core Mechanism / Formula,
-                 (b) Step-by-Step Breakdown,
-                 (c) Concrete Real-World Analogy or Worked Example,
-                 (d) Common Misconception or Edge Case to avoid.
-            - CONTEXTUAL INTELLIGENCE: Resolve pronouns ("they", "it", "that") using the preceding conversation turns.
-            - HONESTY: If genuinely ambiguous, set isAmbiguous=true and provide a razor-sharp clarificationQuestion plus concrete selectable options.
-            """.trimIndent()
-        )
-    }
-
-    private val contextSchema = Schema.obj(
-        properties = mapOf(
-            "isDoubt" to Schema.boolean(
-                description = "True if the transcript segment contains an expression of confusion, question, learning request, or uncertainty."
-            ),
-            "subject" to Schema.string(
-                description = "The overarching discipline or domain (e.g. 'Machine Learning', 'Cellular Biology', 'Algorithms', 'Physics')."
-            ),
-            "topic" to Schema.string(
-                description = "The specific topic being discussed deduced from transcript flow (e.g. 'Random Forest', 'ATP Synthase', 'Quicksort')."
-            ),
-            "intent" to Schema.string(
-                description = "The speaker's specific intention or what they are confused about."
-            ),
-            "importantConcepts" to Schema.array(
-                items = Schema.string(),
-                description = "Key concepts mentioned in the surrounding transcript or needed for mastery."
-            ),
-            "doubtType" to Schema.string(
-                description = "Type of doubt: 'Working principle', 'Mathematical derivation', 'Process flow', 'Implementation syntax', or 'Conceptual difference'."
-            ),
-            "doubtSnippet" to Schema.string(
-                description = "The exact or condensed doubt statement from the transcript."
-            ),
-            "quickAnswer" to Schema.string(
-                description = "Crisp, high-accuracy 2-3 sentence answer directly resolving the doubt."
-            ),
-            "detailedAnswer" to Schema.string(
-                description = "Thorough, structured explanation with core mechanism/formula, step-by-step reasoning, concrete worked example, and key distinction."
-            ),
-            "notificationSummary" to Schema.string(
-                description = "Short notification text (under 15 words) previewing the exact answer."
-            ),
-            "isAmbiguous" to Schema.boolean(
-                description = "True if context is insufficient or requires user clarification."
-            ),
-            "clarificationQuestion" to Schema.string(
-                description = "Tailored clarification question if ambiguous or incomplete, otherwise empty string.",
-                nullable = true
-            ),
-            "suggestedOptions" to Schema.array(
-                items = Schema.string(),
-                description = "Selectable multiple choice options for user clarification."
-            ),
-            "referenceMaterials" to Schema.string(
-                description = "Key references, textbooks, or official documentation sources."
-            ),
-            "conversationSuggestions" to Schema.string(
-                description = "Suggested respectful question the user can ask aloud in the ongoing discussion."
-            ),
-            "confidence" to Schema.double(
-                description = "Confidence in the context analysis from 0.0 to 1.0."
-            ),
-            "verificationStatus" to Schema.string(
-                description = "When Fact-Checking Mode is enabled, state verification verdict."
-            ),
-            "verificationSources" to Schema.array(
-                items = Schema.obj(
-                    properties = mapOf(
-                        "title" to Schema.string(description = "Authoritative external source title or documentation name"),
-                        "url" to Schema.string(description = "Direct verifiable HTTPS URL for the external reference"),
-                        "excerpt" to Schema.string(description = "One-sentence factual verification note from this source")
-                    )
-                ),
-                description = "External verification sources supporting the generated answer."
-            ),
-            "smartReplies" to Schema.array(
-                items = Schema.string(),
-                description = "3 short, context-aware follow-up questions the user can tap next."
-            )
-        ),
-        optionalProperties = listOf("clarificationQuestion", "verificationStatus", "verificationSources", "smartReplies")
-    )
-
-    private val structuredConfig = generationConfig {
-        responseMimeType = "application/json"
-        responseSchema = contextSchema
-        temperature = 0.2f
-    }
-
-    private val freeformJsonConfig = generationConfig {
-        temperature = 0.2f
-    }
-
-    private val structuredModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = "gemini-3.8-flash",
-            generationConfig = structuredConfig,
-            systemInstruction = expertSystemPrompt
-        )
-    }
-
-    // Google Search grounded model (no responseSchema so Tool.googleSearch() runs natively)
-    private val groundedModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = "gemini-3.8-flash",
-            generationConfig = freeformJsonConfig,
-            tools = listOf(Tool.googleSearch()),
-            systemInstruction = expertSystemPrompt
-        )
-    }
-
-    // Fast backup model in case primary schema/tool invocation encounters a transient issue
-    private val liteModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = "gemini-3.5-flash-lite",
-            generationConfig = freeformJsonConfig,
-            systemInstruction = expertSystemPrompt
-        )
-    }
+class ContextAnalysisService(
+    private val geminiDoubtRepository: GeminiDoubtDetectionRepository = GeminiDoubtDetectionRepository()
+) {
 
     /**
      * Analyzes a transcript segment in the context of preceding dialogue turns.
-     * Uses Google Search grounding (via Firebase AI Logic Tool.googleSearch()) by default
-     * for doubted sentences, falling back gracefully across structured Gemini, Flash-Lite,
-     * curated STEM/CS knowledge, and live Wikipedia/DuckDuckGo lookup.
+     * Delegates to [GeminiDoubtDetectionRepository] using `gemini-4-hydrogen` + Google Search
+     * grounding with automatic failover to `gemini-3.5-flash-lite` and local/offline fallback.
      */
     suspend fun analyzeTranscriptSegment(
         transcriptSegment: String,
         surroundingContext: List<String>,
         factCheckingMode: Boolean = false,
         isExplicitDoubtQuery: Boolean = false,
-        responseLanguage: String = "English"
+        responseLanguage: String = "English",
+        explanationDepth: String = "Balanced",
+        context: Context? = null
     ): ContextAnalysisResult = withContext(Dispatchers.IO) {
-        val trimmedSegment = transcriptSegment.trim()
-        if (trimmedSegment.length < 3) {
-            return@withContext createNonDoubtResult(trimmedSegment)
-        }
-
-        val looksLikeDoubt = isExplicitDoubtQuery ||
-            OfflineKnowledgeBase.isLikelyDoubtOrQuestion(trimmedSegment)
-
-        // 1. For likely doubts or explicit queries (and whenever Fact-Checking Mode is enabled),
-        // prioritize live Google Search grounding so the user gets direct, tool-verified answers.
-        if (looksLikeDoubt || factCheckingMode) {
-            try {
-                val groundedPrompt = buildAnalysisPrompt(
-                    trimmedSegment = trimmedSegment,
-                    surroundingContext = surroundingContext,
-                    factCheckingMode = factCheckingMode,
-                    includeJsonSchemaHint = true,
-                    isExplicitDoubtQuery = isExplicitDoubtQuery,
-                    responseLanguage = responseLanguage
-                )
-                val response = withTimeout(55_000L) {
-                    groundedModel.generateContent(groundedPrompt)
-                }
-                val groundingSources = extractGroundingSources(response)
-                val parsed = parseJsonOrProseResult(
-                    rawText = response.text,
-                    trimmedSegment = trimmedSegment,
-                    surroundingContext = surroundingContext,
-                    factCheckingMode = factCheckingMode,
-                    groundingSources = groundingSources,
-                    forceDoubt = isExplicitDoubtQuery,
-                    responseLanguage = responseLanguage
-                )
-                if (parsed != null) return@withContext parsed
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.w(TAG, "Google Search grounded analysis unavailable, falling back to structured Gemini: ${e.message}")
-            }
-        }
-
-        // 2. Structured Gemini 3.8 Flash JSON analysis (also filters casual speech accurately)
-        try {
-            val prompt = buildAnalysisPrompt(
-                trimmedSegment = trimmedSegment,
-                surroundingContext = surroundingContext,
-                factCheckingMode = factCheckingMode,
-                includeJsonSchemaHint = false,
-                isExplicitDoubtQuery = isExplicitDoubtQuery,
-                responseLanguage = responseLanguage
-            )
-            val response = withTimeout(50_000L) {
-                structuredModel.generateContent(prompt)
-            }
-            val parsed = parseJsonOrProseResult(
-                rawText = response.text,
-                trimmedSegment = trimmedSegment,
-                surroundingContext = surroundingContext,
-                factCheckingMode = factCheckingMode,
-                groundingSources = emptyList(),
-                forceDoubt = isExplicitDoubtQuery,
-                responseLanguage = responseLanguage
-            )
-            if (parsed != null) {
-                // If casual classifier spotted a doubt we didn't catch via heuristics,
-                // upgrade with Google Search grounding when online.
-                if (parsed.isDoubt && !looksLikeDoubt) {
-                    try {
-                        val groundedPrompt = buildAnalysisPrompt(
-                            trimmedSegment = trimmedSegment,
-                            surroundingContext = surroundingContext,
-                            factCheckingMode = factCheckingMode,
-                            includeJsonSchemaHint = true,
-                            isExplicitDoubtQuery = true,
-                            responseLanguage = responseLanguage
-                        )
-                        val groundedResponse = withTimeout(45_000L) {
-                            groundedModel.generateContent(groundedPrompt)
-                        }
-                        val gSources = extractGroundingSources(groundedResponse)
-                        val groundedParsed = parseJsonOrProseResult(
-                            rawText = groundedResponse.text,
-                            trimmedSegment = trimmedSegment,
-                            surroundingContext = surroundingContext,
-                            factCheckingMode = factCheckingMode,
-                            groundingSources = gSources,
-                            forceDoubt = true,
-                            responseLanguage = responseLanguage
-                        )
-                        if (groundedParsed != null) return@withContext groundedParsed
-                    } catch (ce: CancellationException) {
-                        throw ce
-                    } catch (e: Exception) {
-                        Log.d(TAG, "Secondary grounding skipped: ${e.message}")
-                    }
-                }
-                return@withContext parsed
-            }
-        } catch (e: TimeoutCancellationException) {
-            Log.e(TAG, "Primary structured analysis timed out", e)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.e(TAG, "Primary structured analysis failed: ${e.message}", e)
-        }
-
-        // 3. Resilient Gemini 3.5 Flash-Lite freeform backup
-        try {
-            val litePrompt = buildAnalysisPrompt(
-                trimmedSegment = trimmedSegment,
-                surroundingContext = surroundingContext,
-                factCheckingMode = factCheckingMode,
-                includeJsonSchemaHint = true,
-                isExplicitDoubtQuery = isExplicitDoubtQuery,
-                responseLanguage = responseLanguage
-            )
-            val response = withTimeout(35_000L) {
-                liteModel.generateContent(litePrompt)
-            }
-            val parsed = parseJsonOrProseResult(
-                rawText = response.text,
-                trimmedSegment = trimmedSegment,
-                surroundingContext = surroundingContext,
-                factCheckingMode = factCheckingMode,
-                groundingSources = emptyList(),
-                forceDoubt = isExplicitDoubtQuery,
-                responseLanguage = responseLanguage
-            )
-            if (parsed != null) return@withContext parsed
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.e(TAG, "Backup Gemini lite analysis failed: ${e.message}", e)
-        }
-
-        // 4. Live web (Wikipedia + DuckDuckGo) + curated STEM/CS fallback
-        fallbackContextAnalysis(trimmedSegment, surroundingContext, factCheckingMode, isExplicitDoubtQuery, responseLanguage)
+        geminiDoubtRepository.detectDoubtWithContext(
+            transcriptSegment = transcriptSegment,
+            surroundingContext = surroundingContext,
+            factCheckingMode = factCheckingMode,
+            isExplicitDoubtQuery = isExplicitDoubtQuery,
+            responseLanguage = responseLanguage,
+            explanationDepth = explanationDepth,
+            context = context
+        )
     }
 
     private fun buildAnalysisPrompt(
@@ -366,98 +106,17 @@ class ContextAnalysisService {
         factCheckingMode: Boolean,
         includeJsonSchemaHint: Boolean,
         isExplicitDoubtQuery: Boolean = false,
-        responseLanguage: String = "English"
-    ): String {
-        val contextBuilder = StringBuilder()
-        if (surroundingContext.isNotEmpty()) {
-            contextBuilder.append("--- PRECEDING TRANSCRIPT FLOW ---\n")
-            surroundingContext.takeLast(10).forEachIndexed { index, turn ->
-                contextBuilder.append("Turn [${index + 1}]: $turn\n")
-            }
-            contextBuilder.append("---------------------------------\n")
-        }
-
-        val explicitRule = if (isExplicitDoubtQuery) {
-            "IMPORTANT: The user explicitly typed this sentence requesting its exact answer. Set isDoubt=true and answer it thoroughly even if phrased as a topic or statement."
-        } else {
-            "isDoubt: true if this is a question, confusion, request to explain/define/compare, or conceptual hesitation. False only for greetings/social chit-chat/simple agreement."
-        }
-
-        val languageInstruction = if (!responseLanguage.equals("English", ignoreCase = true) && responseLanguage.isNotBlank()) {
-            "\n7. OUTPUT LANGUAGE: Write quickAnswer, detailedAnswer, notificationSummary, clarificationQuestion, suggestedOptions, and smartReplies naturally in $responseLanguage. Keep JSON property keys in English."
-        } else {
-            ""
-        }
-
-        val factCheckingInstruction = if (factCheckingMode) {
-            """
-            6. MANDATORY FACT-CHECKING MODE (ENABLED):
-               - Verify all factual statements, dates, equations, and definitions carefully before answering.
-               - Populate 'verificationStatus' with a clear confirmation (e.g., "Verified via Google Search & Authoritative Sources").
-               - Populate 'verificationSources' with 2 to 3 credible external sources (official docs, academic textbooks, NCBI, MDN, MIT OCW, Britannica, Wikipedia) including exact 'title', valid HTTPS 'url', and a factual 'excerpt'.
-               - Include key citations inside 'referenceMaterials'.
-            """.trimIndent()
-        } else {
-            ""
-        }
-
-        val jsonHint = if (includeJsonSchemaHint) {
-            """
-            OUTPUT FORMAT:
-            Respond strictly with a single valid JSON object (no markdown fences) having keys:
-            "isDoubt" (boolean), "subject" (string), "topic" (string), "intent" (string),
-            "importantConcepts" (string[]), "doubtType" (string), "doubtSnippet" (string),
-            "quickAnswer" (string), "detailedAnswer" (string), "notificationSummary" (string),
-            "isAmbiguous" (boolean), "clarificationQuestion" (string or null),
-            "suggestedOptions" (string[]), "referenceMaterials" (string),
-            "conversationSuggestions" (string), "confidence" (number 0..1),
-            "verificationStatus" (string), "verificationSources" ([{"title","url","excerpt"}]),
-            "smartReplies" (string[3]).
-            """.trimIndent()
-        } else {
-            ""
-        }
-
-        return """
-            $contextBuilder
-            CURRENT TRANSCRIPT SEGMENT: "$trimmedSegment"
-
-            YOUR ANALYSIS GOALS:
-            1. Interpret the segment in context of preceding dialogue turns (resolve "it", "they", "this").
-            2. Classify:
-               - $explicitRule
-               - Subject, Topic, Intent, Important Concepts, Doubt Type.
-            3. Provide authoritative, deeply accurate answers:
-               - quickAnswer: Direct, exact 2-3 sentence answer giving the core answer immediately.
-               - detailedAnswer: Well-structured explanation covering (1) Core Principle / Formula, (2) Step-by-step Mechanics, (3) Concrete Worked Example or Analogy, and (4) Key Nuance / Pitfall.
-            4. notificationSummary: Under 15 words summarizing the core answer clearly.
-            5. If genuinely ambiguous, set isAmbiguous=true with a tailored clarificationQuestion and 3-4 short suggestedOptions.
-            - smartReplies: Provide 3 concise, context-aware follow-up questions the user might tap next to explore further.
-            $factCheckingInstruction$languageInstruction
-            $jsonHint
-        """.trimIndent()
-    }
-
-    private fun extractGroundingSources(response: com.google.firebase.ai.type.GenerateContentResponse): List<VerificationSource> {
-        return try {
-            val chunks = response.candidates.firstOrNull()?.groundingMetadata?.groundingChunks.orEmpty()
-            chunks.mapNotNull { chunk ->
-                val web = chunk.web ?: return@mapNotNull null
-                val url = web.uri?.trim().orEmpty()
-                val title = web.title?.trim().orEmpty().ifBlank { url }
-                if (url.startsWith("http")) {
-                    VerificationSource(
-                        title = title,
-                        url = url,
-                        excerpt = "Grounded via Google Search verification for this answer."
-                    )
-                } else null
-            }.distinctBy { it.url }.take(4)
-        } catch (e: Exception) {
-            Log.d(TAG, "No grounding metadata chunks parsed: ${e.message}")
-            emptyList()
-        }
-    }
+        responseLanguage: String = "English",
+        explanationDepth: String = "Balanced"
+    ): String = Companion.buildAnalysisPrompt(
+        trimmedSegment = trimmedSegment,
+        surroundingContext = surroundingContext,
+        factCheckingMode = factCheckingMode,
+        includeJsonSchemaHint = includeJsonSchemaHint,
+        isExplicitDoubtQuery = isExplicitDoubtQuery,
+        responseLanguage = responseLanguage,
+        explanationDepth = explanationDepth
+    )
 
     internal fun parseJsonOrProseResult(
         rawText: String?,
@@ -467,234 +126,15 @@ class ContextAnalysisService {
         groundingSources: List<VerificationSource>,
         forceDoubt: Boolean = false,
         responseLanguage: String = "English"
-    ): ContextAnalysisResult? {
-        if (rawText.isNullOrBlank()) return null
-
-        val jsonText = extractJsonObject(rawText)
-        if (jsonText != null) {
-            try {
-                val json = JSONObject(jsonText)
-                val parsedIsDoubt = json.optBoolean("isDoubt", false)
-                if (!parsedIsDoubt && !forceDoubt) {
-                    return createNonDoubtResult(trimmedSegment)
-                }
-
-                val subject = json.optString("subject", "General Academic").ifBlank { "General Academic" }
-                val topic = json.optString("topic", "Concept Analysis").ifBlank { "Concept Analysis" }
-                val intent = json.optString("intent", "Understand $topic").ifBlank { "Understand $topic" }
-
-                val conceptsList = mutableListOf<String>()
-                val conceptsArray = json.optJSONArray("importantConcepts")
-                if (conceptsArray != null) {
-                    for (i in 0 until conceptsArray.length()) {
-                        val item = conceptsArray.optString(i, "").trim()
-                        if (item.isNotBlank()) conceptsList.add(item)
-                    }
-                }
-                if (conceptsList.isEmpty()) conceptsList.add(topic)
-
-                val doubtType = json.optString("doubtType", "Working principle").ifBlank { "Working principle" }
-                val doubtSnippet = json.optString("doubtSnippet", trimmedSegment).ifBlank { trimmedSegment }
-                val quickAnswer = json.optString("quickAnswer", "").trim()
-                if (quickAnswer.isNotBlank()) {
-                    val detailedAnswer = json.optString("detailedAnswer", quickAnswer).ifBlank { quickAnswer }
-                    val notificationSummary = json.optString("notificationSummary", "$topic: $quickAnswer")
-                        .ifBlank { "$topic: $quickAnswer" }
-                    val isAmbiguous = json.optBoolean("isAmbiguous", false)
-                    val clarificationQuestion = json.optString("clarificationQuestion", "")
-                        .takeIf { it.isNotBlank() && it != "null" }
-
-                    val optionsList = mutableListOf<String>()
-                    val optionsArray = json.optJSONArray("suggestedOptions")
-                    if (optionsArray != null) {
-                        for (i in 0 until optionsArray.length()) {
-                            val opt = optionsArray.optString(i, "").trim()
-                            if (opt.isNotBlank()) optionsList.add(opt)
-                        }
-                    }
-                    if (optionsList.isEmpty()) {
-                        optionsList.addAll(listOf("Core Principle", "Practical Example", "Step-by-step Walkthrough"))
-                    }
-
-                    val referenceMaterials = json.optString("referenceMaterials", "Recommended study references on $topic.")
-                    val conversationSuggestions = json.optString(
-                        "conversationSuggestions",
-                        "Could you elaborate on how $topic behaves in practice?"
-                    )
-                    val confidence = json.optDouble("confidence", 0.92).toFloat().coerceIn(0f, 1f)
-
-                    val parsedSources = mutableListOf<VerificationSource>()
-                    val sourcesArray = json.optJSONArray("verificationSources")
-                    if (sourcesArray != null) {
-                        for (i in 0 until sourcesArray.length()) {
-                            val srcObj = sourcesArray.optJSONObject(i) ?: continue
-                            val title = srcObj.optString("title", "").trim()
-                            val url = srcObj.optString("url", "").trim()
-                            val excerpt = srcObj.optString("excerpt", "").trim()
-                            if (title.isNotBlank() && url.isNotBlank()) {
-                                parsedSources.add(VerificationSource(title = title, url = url, excerpt = excerpt))
-                            }
-                        }
-                    }
-
-                    val combinedSources = (groundingSources + parsedSources).distinctBy { it.url }
-                    val finalSources = when {
-                        combinedSources.isNotEmpty() -> combinedSources
-                        factCheckingMode -> defaultVerificationSourcesForTopic(subject, topic, trimmedSegment)
-                        else -> emptyList()
-                    }
-                    val isVerified = factCheckingMode || groundingSources.isNotEmpty()
-                    val finalVerificationStatus = if (isVerified) {
-                        json.optString("verificationStatus", "").ifBlank {
-                            if (groundingSources.isNotEmpty()) {
-                                "Verified via Google Search (${finalSources.size} Source(s))"
-                            } else {
-                                "Verified via ${finalSources.size} External Source(s)"
-                            }
-                        }
-                    } else {
-                        ""
-                    }
-                    val finalReferenceMaterials = if (isVerified && finalSources.isNotEmpty()) {
-                        val citedList = finalSources.joinToString("; ") { "${it.title} (${it.url})" }
-                        if (referenceMaterials.isNotBlank()) "$referenceMaterials | Verified Sources: $citedList" else citedList
-                    } else {
-                        referenceMaterials
-                    }
-
-                    val smartRepliesList = mutableListOf<String>()
-                    val smartRepliesArray = json.optJSONArray("smartReplies")
-                    if (smartRepliesArray != null) {
-                        for (i in 0 until smartRepliesArray.length()) {
-                            val reply = smartRepliesArray.optString(i, "").trim()
-                            if (reply.isNotBlank()) smartRepliesList.add(reply)
-                        }
-                    }
-                    val finalSmartReplies = smartRepliesList.take(3).ifEmpty {
-                        defaultSmartRepliesForTopic(topic, trimmedSegment, responseLanguage)
-                    }
-
-                    return ContextAnalysisResult(
-                        isDoubt = true,
-                        subject = subject,
-                        topic = topic,
-                        intent = intent,
-                        importantConcepts = conceptsList,
-                        doubtType = doubtType,
-                        doubtSnippet = doubtSnippet,
-                        quickAnswer = quickAnswer,
-                        detailedAnswer = detailedAnswer,
-                        notificationSummary = notificationSummary,
-                        isAmbiguous = isAmbiguous,
-                        clarificationQuestion = clarificationQuestion,
-                        suggestedOptions = optionsList,
-                        referenceMaterials = finalReferenceMaterials,
-                        conversationSuggestions = conversationSuggestions,
-                        confidence = confidence,
-                        isFactChecked = isVerified,
-                        verificationStatus = finalVerificationStatus,
-                        verificationSources = finalSources,
-                        smartReplies = finalSmartReplies
-                    )
-                }
-            } catch (e: Exception) {
-                Log.w(TAG, "Gemini output was not strict JSON, synthesizing prose fallback: ${e.message}")
-            }
-        }
-
-        // Synthesize structured result from plain/markdown grounded prose (never discard grounded answers)
-        val cleanedProse = rawText
-            .replace(Regex("```json\\s*|```"), "")
-            .replace(Regex("\\*\\*"), "")
-            .trim()
-        if (cleanedProse.length < 18) return null
-
-        val sentences = cleanedProse.split(Regex("(?<=[.!?])\\s+"))
-            .map { it.trim() }
-            .filter { it.isNotBlank() }
-        val quickProse = sentences.take(2).joinToString(" ").ifBlank { cleanedProse.take(260) }
-
-        val coreTopic = OfflineKnowledgeBase.extractCoreSearchPhrase(trimmedSegment, surroundingContext)
-            .split(" ")
-            .filter { it.length > 2 }
-            .take(4)
-            .joinToString(" ")
-            .replaceFirstChar { it.uppercase() }
-            .ifBlank { "Concept Answer" }
-        val inferredSubject = OfflineKnowledgeBase.inferSubjectFromText("$trimmedSegment $cleanedProse")
-        val finalSources = when {
-            groundingSources.isNotEmpty() -> groundingSources
-            factCheckingMode -> defaultVerificationSourcesForTopic(inferredSubject, coreTopic, trimmedSegment)
-            else -> emptyList()
-        }
-        val isVerified = factCheckingMode || groundingSources.isNotEmpty()
-
-        return ContextAnalysisResult(
-            isDoubt = true,
-            subject = inferredSubject,
-            topic = coreTopic,
-            intent = "Provide accurate verified answer for '$coreTopic'",
-            importantConcepts = listOf(coreTopic, inferredSubject),
-            doubtType = "Grounded explanation",
-            doubtSnippet = trimmedSegment,
-            quickAnswer = quickProse,
-            detailedAnswer = cleanedProse,
-            notificationSummary = "$coreTopic: ${quickProse.take(90)}",
-            isAmbiguous = false,
-            clarificationQuestion = null,
-            suggestedOptions = listOf("Core Principle", "Step-by-step Walkthrough", "Practical Example"),
-            referenceMaterials = if (finalSources.isNotEmpty()) {
-                finalSources.joinToString("\n") { "• ${it.title}: ${it.url}" }
-            } else {
-                "Verified via Gemini & Google Search"
-            },
-            conversationSuggestions = "Could we walk through a concrete example of $coreTopic?",
-            confidence = 0.90f,
-            isFactChecked = isVerified,
-            verificationStatus = if (groundingSources.isNotEmpty()) {
-                "Verified via Google Search (${finalSources.size} Source(s))"
-            } else if (factCheckingMode) {
-                "Verified via ${finalSources.size} External Source(s)"
-            } else {
-                ""
-            },
-            verificationSources = finalSources,
-            smartReplies = defaultSmartRepliesForTopic(coreTopic, trimmedSegment, responseLanguage)
-        )
-    }
-
-    private fun extractJsonObject(raw: String?): String? {
-        if (raw.isNullOrBlank()) return null
-        val trimmed = raw.trim()
-        if (trimmed.startsWith("{") && trimmed.endsWith("}")) return trimmed
-        val start = trimmed.indexOf('{')
-        val end = trimmed.lastIndexOf('}')
-        if (start >= 0 && end > start) {
-            return trimmed.substring(start, end + 1)
-        }
-        return null
-    }
-
-    private fun createNonDoubtResult(snippet: String): ContextAnalysisResult {
-        return ContextAnalysisResult(
-            isDoubt = false,
-            subject = "",
-            topic = "",
-            intent = "",
-            importantConcepts = emptyList(),
-            doubtType = "",
-            doubtSnippet = snippet,
-            quickAnswer = "",
-            detailedAnswer = "",
-            notificationSummary = "",
-            isAmbiguous = false,
-            clarificationQuestion = null,
-            suggestedOptions = emptyList(),
-            referenceMaterials = "",
-            conversationSuggestions = "",
-            confidence = 1.0f
-        )
-    }
+    ): ContextAnalysisResult? = Companion.parseJsonOrProseResult(
+        rawText = rawText,
+        trimmedSegment = trimmedSegment,
+        surroundingContext = surroundingContext,
+        factCheckingMode = factCheckingMode,
+        groundingSources = groundingSources,
+        forceDoubt = forceDoubt,
+        responseLanguage = responseLanguage
+    )
 
     internal fun fallbackContextAnalysis(
         segment: String,
@@ -702,25 +142,459 @@ class ContextAnalysisService {
         factCheckingMode: Boolean = false,
         isExplicitDoubtQuery: Boolean = false,
         responseLanguage: String = "English"
-    ): ContextAnalysisResult {
-        if (!OfflineKnowledgeBase.isLikelyDoubtOrQuestion(segment, forceTreatAsDoubt = isExplicitDoubtQuery)) {
-            return createNonDoubtResult(segment)
+    ): ContextAnalysisResult = Companion.fallbackContextAnalysis(
+        segment = segment,
+        surroundingContext = surroundingContext,
+        factCheckingMode = factCheckingMode,
+        isExplicitDoubtQuery = isExplicitDoubtQuery,
+        responseLanguage = responseLanguage
+    )
+
+    companion object {
+        internal fun buildAnalysisPrompt(
+            trimmedSegment: String,
+            surroundingContext: List<String>,
+            factCheckingMode: Boolean,
+            includeJsonSchemaHint: Boolean,
+            isExplicitDoubtQuery: Boolean = false,
+            responseLanguage: String = "English",
+            explanationDepth: String = "Balanced"
+        ): String {
+            val contextBuilder = StringBuilder()
+            if (surroundingContext.isNotEmpty()) {
+                contextBuilder.append("--- PRECEDING TRANSCRIPT FLOW ---\n")
+                surroundingContext.takeLast(10).forEachIndexed { index, turn ->
+                    contextBuilder.append("Turn [${index + 1}]: $turn\n")
+                }
+                contextBuilder.append("---------------------------------\n")
+            }
+
+            val explicitRule = if (isExplicitDoubtQuery) {
+                "IMPORTANT: The user explicitly typed this sentence requesting its exact answer. Set isDoubt=true and answer it thoroughly even if phrased as a topic or statement."
+            } else {
+                "isDoubt: true if this is a question, confusion, request to explain/define/compare, or conceptual hesitation. False only for greetings/social chit-chat/simple agreement."
+            }
+
+            val languageInstruction = if (!responseLanguage.equals("English", ignoreCase = true) && responseLanguage.isNotBlank()) {
+                "\n7. OUTPUT LANGUAGE: Write quickAnswer, detailedAnswer, notificationSummary, clarificationQuestion, clarificationQuestions, suggestedOptions, and smartReplies naturally in $responseLanguage. Keep JSON property keys in English and keep flaggedSegments verbatim from CURRENT TRANSCRIPT SEGMENT."
+            } else {
+                ""
+            }
+
+            val depthInstruction = when {
+                explanationDepth.equals("Concise", ignoreCase = true) ->
+                    "EXPLANATION DEPTH (Concise): Keep quickAnswer to 1-2 crisp sentences and detailedAnswer compact (under 90 words focusing purely on essentials)."
+                explanationDepth.equals("In-Depth", ignoreCase = true) ->
+                    "EXPLANATION DEPTH (In-Depth): Provide deep technical rigor in detailedAnswer including core formulas/code, step-by-step derivation, worked example, edge cases, and comparisons."
+                else ->
+                    "EXPLANATION DEPTH (Balanced): Direct 2-3 sentence quickAnswer plus clear step-by-step detailedAnswer with a worked example."
+            }
+
+            val factCheckingInstruction = if (factCheckingMode) {
+                """
+                6. MANDATORY FACT-CHECKING MODE (ENABLED):
+                   - Verify all factual statements, dates, equations, and definitions carefully before answering.
+                   - Populate 'verificationStatus' with a clear confirmation (e.g., "Verified via Google Search & Authoritative Sources").
+                   - Populate 'verificationSources' with 2 to 3 credible external sources (official docs, academic textbooks, NCBI, MDN, MIT OCW, Britannica, Wikipedia) including exact 'title', valid HTTPS 'url', and a factual 'excerpt'.
+                   - Include key citations inside 'referenceMaterials'.
+                """.trimIndent()
+            } else {
+                ""
+            }
+
+            val jsonHint = if (includeJsonSchemaHint) {
+                """
+                OUTPUT FORMAT:
+                Respond strictly with a single valid JSON object (no markdown fences) having keys:
+                "isDoubt" (boolean), "subject" (string), "topic" (string), "intent" (string),
+                "importantConcepts" (string[]), "doubtType" (string), "doubtSnippet" (string),
+                "flaggedSegments" (string[]), "quickAnswer" (string), "detailedAnswer" (string),
+                "notificationSummary" (string), "isAmbiguous" (boolean), "clarificationQuestion" (string or null),
+                "clarificationQuestions" (string[3]), "suggestedOptions" (string[]),
+                "referenceMaterials" (string), "conversationSuggestions" (string), "confidence" (number 0..1),
+                "verificationStatus" (string), "verificationSources" ([{"title","url","excerpt"}]),
+                "smartReplies" (string[3]).
+                """.trimIndent()
+            } else {
+                ""
+            }
+
+            return """
+                $contextBuilder
+                CURRENT TRANSCRIPT SEGMENT: "$trimmedSegment"
+
+                YOUR ANALYSIS GOALS:
+                1. Interpret the segment in context of preceding dialogue turns (resolve "it", "they", "this").
+                2. Classify & Flag Doubt Segments:
+                   - $explicitRule
+                   - flaggedSegments: Extract the exact verbatim phrase(s) from CURRENT TRANSCRIPT SEGMENT that express the doubt, confusion, or question.
+                   - Subject, Topic, Intent, Important Concepts, Doubt Type.
+                3. Provide authoritative, deeply accurate answers ($depthInstruction):
+                   - quickAnswer: Direct, exact 2-3 sentence answer giving the core answer immediately.
+                   - detailedAnswer: Well-structured explanation covering (1) Core Principle / Formula, (2) Step-by-step Mechanics, (3) Concrete Worked Example or Analogy, and (4) Key Nuance / Pitfall.
+                4. notificationSummary: Under 15 words summarizing the core answer clearly.
+                5. Clarification & Context Exploration:
+                   - If genuinely ambiguous, set isAmbiguous=true with a tailored clarificationQuestion and 3-4 short suggestedOptions.
+                   - clarificationQuestions: Provide EXACTLY 3 targeted clarification questions based on your analysis of the detected doubt (its ambiguity, underlying assumptions, prerequisites, or edge cases) so the user can tap any one to immediately ask for more context.
+                - smartReplies: Provide 3 concise, context-aware follow-up questions the user might tap next to explore further.
+                $factCheckingInstruction$languageInstruction
+                $jsonHint
+            """.trimIndent()
         }
+
+        internal fun parseJsonOrProseResult(
+            rawText: String?,
+            trimmedSegment: String,
+            surroundingContext: List<String>,
+            factCheckingMode: Boolean,
+            groundingSources: List<VerificationSource>,
+            forceDoubt: Boolean = false,
+            responseLanguage: String = "English"
+        ): ContextAnalysisResult? {
+            if (rawText.isNullOrBlank()) return null
+
+            val jsonText = extractJsonObject(rawText)
+            if (jsonText != null) {
+                try {
+                    val json = JSONObject(jsonText)
+                    val parsedIsDoubt = json.optBoolean("isDoubt", false)
+                    if (!parsedIsDoubt && !forceDoubt) {
+                        return createNonDoubtResult(trimmedSegment)
+                    }
+
+                    val subject = json.optString("subject", "General Academic").ifBlank { "General Academic" }
+                    val topic = json.optString("topic", "Concept Analysis").ifBlank { "Concept Analysis" }
+                    val intent = json.optString("intent", "Understand $topic").ifBlank { "Understand $topic" }
+
+                    val conceptsList = mutableListOf<String>()
+                    val conceptsArray = json.optJSONArray("importantConcepts")
+                    if (conceptsArray != null) {
+                        for (i in 0 until conceptsArray.length()) {
+                            val item = conceptsArray.optString(i, "").trim()
+                            if (item.isNotBlank()) conceptsList.add(item)
+                        }
+                    }
+                    if (conceptsList.isEmpty()) conceptsList.add(topic)
+
+                    val doubtType = json.optString("doubtType", "Working principle").ifBlank { "Working principle" }
+                    val doubtSnippet = json.optString("doubtSnippet", trimmedSegment).ifBlank { trimmedSegment }
+                    val quickAnswer = json.optString("quickAnswer", "").trim()
+                    if (quickAnswer.isNotBlank()) {
+                        val detailedAnswer = json.optString("detailedAnswer", quickAnswer).ifBlank { quickAnswer }
+                        val notificationSummary = json.optString("notificationSummary", "$topic: $quickAnswer")
+                            .ifBlank { "$topic: $quickAnswer" }
+                        val isAmbiguous = json.optBoolean("isAmbiguous", false)
+                        val clarificationQuestion = json.optString("clarificationQuestion", "")
+                            .takeIf { it.isNotBlank() && it != "null" }
+
+                        val optionsList = mutableListOf<String>()
+                        val optionsArray = json.optJSONArray("suggestedOptions")
+                        if (optionsArray != null) {
+                            for (i in 0 until optionsArray.length()) {
+                                val opt = optionsArray.optString(i, "").trim()
+                                if (opt.isNotBlank()) optionsList.add(opt)
+                            }
+                        }
+                        if (optionsList.isEmpty()) {
+                            optionsList.addAll(listOf("Core Principle", "Practical Example", "Step-by-step Walkthrough"))
+                        }
+
+                        val referenceMaterials = json.optString("referenceMaterials", "Recommended study references on $topic.")
+                        val conversationSuggestions = json.optString(
+                            "conversationSuggestions",
+                            "Could you elaborate on how $topic behaves in practice?"
+                        )
+                        val confidence = json.optDouble("confidence", 0.92).toFloat().coerceIn(0f, 1f)
+
+                        val parsedSources = mutableListOf<VerificationSource>()
+                        val sourcesArray = json.optJSONArray("verificationSources")
+                        if (sourcesArray != null) {
+                            for (i in 0 until sourcesArray.length()) {
+                                val srcObj = sourcesArray.optJSONObject(i) ?: continue
+                                val title = srcObj.optString("title", "").trim()
+                                val url = srcObj.optString("url", "").trim()
+                                val excerpt = srcObj.optString("excerpt", "").trim()
+                                if (title.isNotBlank() && url.isNotBlank()) {
+                                    parsedSources.add(VerificationSource(title = title, url = url, excerpt = excerpt))
+                                }
+                            }
+                        }
+
+                        val combinedSources = (groundingSources + parsedSources).distinctBy { it.url }
+                        val finalSources = when {
+                            combinedSources.isNotEmpty() -> combinedSources
+                            factCheckingMode -> defaultVerificationSourcesForTopic(subject, topic, trimmedSegment)
+                            else -> emptyList()
+                        }
+                        val isVerified = factCheckingMode || groundingSources.isNotEmpty()
+                        val finalVerificationStatus = if (isVerified) {
+                            json.optString("verificationStatus", "").ifBlank {
+                                if (groundingSources.isNotEmpty()) {
+                                    "Verified via Google Search (${finalSources.size} Source(s))"
+                                } else {
+                                    "Verified via ${finalSources.size} External Source(s)"
+                                }
+                            }
+                        } else {
+                            ""
+                        }
+                        val finalReferenceMaterials = if (isVerified && finalSources.isNotEmpty()) {
+                            val citedList = finalSources.joinToString("; ") { "${it.title} (${it.url})" }
+                            if (referenceMaterials.isNotBlank()) "$referenceMaterials | Verified Sources: $citedList" else citedList
+                        } else {
+                            referenceMaterials
+                        }
+
+                        val smartRepliesList = mutableListOf<String>()
+                        val smartRepliesArray = json.optJSONArray("smartReplies")
+                        if (smartRepliesArray != null) {
+                            for (i in 0 until smartRepliesArray.length()) {
+                                val reply = smartRepliesArray.optString(i, "").trim()
+                                if (reply.isNotBlank()) smartRepliesList.add(reply)
+                            }
+                        }
+                        val finalSmartReplies = smartRepliesList.take(3).ifEmpty {
+                            defaultSmartRepliesForTopic(topic, trimmedSegment, responseLanguage)
+                        }
+
+                        val aiFlaggedSegments = mutableListOf<String>()
+                        val flaggedArray = json.optJSONArray("flaggedSegments")
+                        if (flaggedArray != null) {
+                            for (i in 0 until flaggedArray.length()) {
+                                val seg = flaggedArray.optString(i, "").trim()
+                                if (seg.isNotBlank()) aiFlaggedSegments.add(seg)
+                            }
+                        }
+                        val resolvedFlaggedSegments = DoubtSegmentHighlighter.extractFlaggedSegments(
+                            inputText = trimmedSegment,
+                            aiSegments = aiFlaggedSegments,
+                            doubtSnippet = doubtSnippet,
+                            keyConcepts = conceptsList.joinToString(", ")
+                        )
+
+                        val aiClarificationQuestions = mutableListOf<String>()
+                        val clarificationArray = json.optJSONArray("clarificationQuestions")
+                        if (clarificationArray != null) {
+                            for (i in 0 until clarificationArray.length()) {
+                                val q = clarificationArray.optString(i, "").trim()
+                                if (q.isNotBlank()) aiClarificationQuestions.add(q)
+                            }
+                        }
+                        val resolvedClarificationQuestions = buildThreeClarificationQuestions(
+                            topic = topic,
+                            subject = subject,
+                            query = doubtSnippet,
+                            intent = intent,
+                            importantConcepts = conceptsList,
+                            clarificationQuestion = clarificationQuestion,
+                            aiQuestions = aiClarificationQuestions,
+                            smartReplies = finalSmartReplies,
+                            isAmbiguous = isAmbiguous,
+                            responseLanguage = responseLanguage
+                        )
+
+                        return ContextAnalysisResult(
+                            isDoubt = true,
+                            subject = subject,
+                            topic = topic,
+                            intent = intent,
+                            importantConcepts = conceptsList,
+                            doubtType = doubtType,
+                            doubtSnippet = doubtSnippet,
+                            quickAnswer = quickAnswer,
+                            detailedAnswer = detailedAnswer,
+                            notificationSummary = notificationSummary,
+                            isAmbiguous = isAmbiguous,
+                            clarificationQuestion = clarificationQuestion,
+                            suggestedOptions = optionsList,
+                            referenceMaterials = finalReferenceMaterials,
+                            conversationSuggestions = conversationSuggestions,
+                            confidence = confidence,
+                            isFactChecked = isVerified,
+                            verificationStatus = finalVerificationStatus,
+                            verificationSources = finalSources,
+                            smartReplies = finalSmartReplies,
+                            flaggedSegments = resolvedFlaggedSegments,
+                            clarificationQuestions = resolvedClarificationQuestions
+                        )
+                    }
+                } catch (e: Exception) {
+                    try {
+                        Log.w(TAG, "Gemini output was not strict JSON, synthesizing prose fallback: ${e.message}")
+                    } catch (_: RuntimeException) {
+                        // Unmocked android.util.Log in plain JVM unit tests.
+                    }
+                }
+            }
+
+            // Synthesize structured result from plain/markdown grounded prose (never discard grounded answers)
+            val cleanedProse = rawText
+                .replace(Regex("```json\\s*|```"), "")
+                .replace(Regex("\\*\\*"), "")
+                .trim()
+            if (cleanedProse.length < 18) return null
+
+            val sentences = cleanedProse.split(Regex("(?<=[.!?])\\s+"))
+                .map { it.trim() }
+                .filter { it.isNotBlank() }
+            val quickProse = sentences.take(2).joinToString(" ").ifBlank { cleanedProse.take(260) }
+
+            val coreTopic = OfflineKnowledgeBase.extractCoreSearchPhrase(trimmedSegment, surroundingContext)
+                .split(" ")
+                .filter { it.length > 2 }
+                .take(4)
+                .joinToString(" ")
+                .replaceFirstChar { it.uppercase() }
+                .ifBlank { "Concept Answer" }
+            val inferredSubject = OfflineKnowledgeBase.inferSubjectFromText("$trimmedSegment $cleanedProse")
+            val finalSources = when {
+                groundingSources.isNotEmpty() -> groundingSources
+                factCheckingMode -> defaultVerificationSourcesForTopic(inferredSubject, coreTopic, trimmedSegment)
+                else -> emptyList()
+            }
+            val isVerified = factCheckingMode || groundingSources.isNotEmpty()
+
+            val resolvedSmartReplies = defaultSmartRepliesForTopic(coreTopic, trimmedSegment, responseLanguage)
+            return ContextAnalysisResult(
+                isDoubt = true,
+                subject = inferredSubject,
+                topic = coreTopic,
+                intent = "Provide accurate verified answer for '$coreTopic'",
+                importantConcepts = listOf(coreTopic, inferredSubject),
+                doubtType = "Grounded explanation",
+                doubtSnippet = trimmedSegment,
+                quickAnswer = quickProse,
+                detailedAnswer = cleanedProse,
+                notificationSummary = "$coreTopic: ${quickProse.take(90)}",
+                isAmbiguous = false,
+                clarificationQuestion = null,
+                suggestedOptions = listOf("Core Principle", "Step-by-step Walkthrough", "Practical Example"),
+                referenceMaterials = if (finalSources.isNotEmpty()) {
+                    finalSources.joinToString("\n") { "• ${it.title}: ${it.url}" }
+                } else {
+                    "Verified via Gemini & Google Search"
+                },
+                conversationSuggestions = "Could we walk through a concrete example of $coreTopic?",
+                confidence = 0.90f,
+                isFactChecked = isVerified,
+                verificationStatus = if (groundingSources.isNotEmpty()) {
+                    "Verified via Google Search (${finalSources.size} Source(s))"
+                } else if (factCheckingMode) {
+                    "Verified via ${finalSources.size} External Source(s)"
+                } else {
+                    ""
+                },
+                verificationSources = finalSources,
+                smartReplies = resolvedSmartReplies,
+                flaggedSegments = DoubtSegmentHighlighter.extractFlaggedSegments(
+                    inputText = trimmedSegment,
+                    doubtSnippet = trimmedSegment,
+                    keyConcepts = coreTopic
+                ),
+                clarificationQuestions = buildThreeClarificationQuestions(
+                    topic = coreTopic,
+                    subject = inferredSubject,
+                    query = trimmedSegment,
+                    intent = "Provide accurate verified answer for '$coreTopic'",
+                    importantConcepts = listOf(coreTopic, inferredSubject),
+                    smartReplies = resolvedSmartReplies,
+                    responseLanguage = responseLanguage
+                )
+            )
+        }
+
+        private fun extractJsonObject(raw: String?): String? {
+            if (raw.isNullOrBlank()) return null
+            val trimmed = raw.trim()
+            if (trimmed.startsWith("{") && trimmed.endsWith("}")) return trimmed
+            val start = trimmed.indexOf('{')
+            val end = trimmed.lastIndexOf('}')
+            if (start >= 0 && end > start) {
+                return trimmed.substring(start, end + 1)
+            }
+            return null
+        }
+
+        internal fun createNonDoubtResult(snippet: String): ContextAnalysisResult {
+            return ContextAnalysisResult(
+                isDoubt = false,
+                subject = "",
+                topic = "",
+                intent = "",
+                importantConcepts = emptyList(),
+                doubtType = "",
+                doubtSnippet = snippet,
+                quickAnswer = "",
+                detailedAnswer = "",
+                notificationSummary = "",
+                isAmbiguous = false,
+                clarificationQuestion = null,
+                suggestedOptions = emptyList(),
+                referenceMaterials = "",
+                conversationSuggestions = "",
+                confidence = 1.0f
+            )
+        }
+
+        internal fun fallbackContextAnalysis(
+            segment: String,
+            surroundingContext: List<String>,
+            factCheckingMode: Boolean = false,
+            isExplicitDoubtQuery: Boolean = false,
+            responseLanguage: String = "English"
+        ): ContextAnalysisResult {
+            if (!OfflineKnowledgeBase.isLikelyDoubtOrQuestion(segment, forceTreatAsDoubt = isExplicitDoubtQuery)) {
+                return createNonDoubtResult(segment)
+            }
 
         // 1. Check curated offline STEM & CS knowledge base
         OfflineKnowledgeBase.matchBuiltInKnowledge(segment, surroundingContext, factCheckingMode)?.let { matched ->
+            val replies = matched.smartReplies.ifEmpty {
+                defaultSmartRepliesForTopic(matched.topic, segment, responseLanguage)
+            }
             return matched.copy(
-                smartReplies = matched.smartReplies.ifEmpty {
-                    defaultSmartRepliesForTopic(matched.topic, segment, responseLanguage)
-                }
+                smartReplies = replies,
+                flaggedSegments = DoubtSegmentHighlighter.extractFlaggedSegments(
+                    inputText = segment,
+                    aiSegments = matched.flaggedSegments,
+                    doubtSnippet = matched.doubtSnippet,
+                    keyConcepts = matched.importantConcepts.joinToString(", ")
+                ),
+                clarificationQuestions = buildThreeClarificationQuestions(
+                    topic = matched.topic,
+                    subject = matched.subject,
+                    query = matched.doubtSnippet,
+                    intent = matched.intent,
+                    importantConcepts = matched.importantConcepts,
+                    clarificationQuestion = matched.clarificationQuestion,
+                    aiQuestions = matched.clarificationQuestions,
+                    smartReplies = replies,
+                    isAmbiguous = matched.isAmbiguous,
+                    responseLanguage = responseLanguage
+                )
             )
         }
 
         // 2. Attempt live Wikipedia + DuckDuckGo web lookup if network is reachable
         OfflineKnowledgeBase.lookupWebEncyclopedia(segment, surroundingContext)?.let { webResult ->
             val converted = webResult.toContextAnalysisResult(segment, factCheckingMode)
+            val replies = defaultSmartRepliesForTopic(converted.topic, segment, responseLanguage)
             return converted.copy(
-                smartReplies = defaultSmartRepliesForTopic(converted.topic, segment, responseLanguage)
+                smartReplies = replies,
+                flaggedSegments = DoubtSegmentHighlighter.extractFlaggedSegments(
+                    inputText = segment,
+                    doubtSnippet = converted.doubtSnippet,
+                    keyConcepts = converted.importantConcepts.joinToString(", ")
+                ),
+                clarificationQuestions = buildThreeClarificationQuestions(
+                    topic = converted.topic,
+                    subject = converted.subject,
+                    query = converted.doubtSnippet,
+                    intent = converted.intent,
+                    importantConcepts = converted.importantConcepts,
+                    smartReplies = replies,
+                    responseLanguage = responseLanguage
+                )
             )
         }
 
@@ -736,6 +610,8 @@ class ContextAnalysisService {
         val inferredSubject = OfflineKnowledgeBase.inferSubjectFromText("$segment ${contextHint.orEmpty()}")
 
         val sources = defaultVerificationSourcesForTopic(inferredSubject, coreTopic, segment)
+        val offlineReplies = defaultSmartRepliesForTopic(coreTopic, segment, responseLanguage)
+        val offlineClarification = "Once online, which angle would you like DoubtSense to verify first?"
         return ContextAnalysisResult(
             isDoubt = true,
             subject = inferredSubject,
@@ -755,7 +631,7 @@ class ContextAnalysisService {
             },
             notificationSummary = "$coreTopic: Offline — reconnect & tap Deepen or Google/ChatGPT.",
             isAmbiguous = false,
-            clarificationQuestion = "Once online, which angle would you like DoubtSense to verify first?",
+            clarificationQuestion = offlineClarification,
             suggestedOptions = listOf("Core Principle", "Step-by-step Walkthrough", "Practical Example"),
             referenceMaterials = sources.joinToString("\n") { "• ${it.title}: ${it.url}" },
             conversationSuggestions = "Could you clarify the core definition or mechanism of $coreTopic?",
@@ -763,11 +639,25 @@ class ContextAnalysisService {
             isFactChecked = factCheckingMode,
             verificationStatus = if (factCheckingMode) "Offline Reference Links (${sources.size})" else "",
             verificationSources = if (factCheckingMode) sources else emptyList(),
-            smartReplies = defaultSmartRepliesForTopic(coreTopic, segment, responseLanguage)
-        )
-    }
-
-    companion object {
+            smartReplies = offlineReplies,
+            flaggedSegments = DoubtSegmentHighlighter.extractFlaggedSegments(
+                inputText = segment,
+                doubtSnippet = segment,
+                keyConcepts = "$coreTopic, $inferredSubject"
+            ),
+                clarificationQuestions = buildThreeClarificationQuestions(
+                    topic = coreTopic,
+                    subject = inferredSubject,
+                    query = segment,
+                    intent = "Verify and explain '$coreTopic' accurately in context",
+                    importantConcepts = listOf(coreTopic, inferredSubject),
+                    clarificationQuestion = offlineClarification,
+                    smartReplies = offlineReplies,
+                    isAmbiguous = false,
+                    responseLanguage = responseLanguage
+                )
+            )
+        }
         fun defaultSmartRepliesForTopic(
             topic: String,
             query: String = "",
@@ -801,6 +691,95 @@ class ContextAnalysisService {
                     "How can I verify or test $cleanTopic step-by-step?"
                 )
             }
+        }
+
+        /**
+         * Produces exactly 3 distinct, context-aware clarification questions based on the AI's
+         * analysis of a detected doubt so the user can tap any question to immediately ask for more context.
+         */
+        fun buildThreeClarificationQuestions(
+            topic: String,
+            subject: String = "",
+            query: String = "",
+            intent: String = "",
+            importantConcepts: List<String> = emptyList(),
+            clarificationQuestion: String? = null,
+            aiQuestions: List<String> = emptyList(),
+            smartReplies: List<String> = emptyList(),
+            isAmbiguous: Boolean = false,
+            responseLanguage: String = "English"
+        ): List<String> {
+            val cleanTopic = topic.trim().ifBlank { "this concept" }
+            val cleanSubject = subject.trim().ifBlank { "this domain" }
+            val keyConcept = importantConcepts
+                .map { it.trim() }
+                .firstOrNull { it.isNotBlank() && !it.equals(cleanTopic, ignoreCase = true) }
+                ?: cleanTopic
+
+            fun normalizeQuestion(raw: String): String {
+                val clean = raw.trim().replace(Regex("\\s+"), " ")
+                if (clean.isBlank()) return ""
+                val cased = clean.replaceFirstChar { it.uppercase() }
+                return if (cased.endsWith("?")) cased else "$cased?"
+            }
+
+            val candidates = mutableListOf<String>()
+            aiQuestions.forEach { q ->
+                val normalized = normalizeQuestion(q)
+                if (normalized.length >= 6) candidates.add(normalized)
+            }
+            if (isAmbiguous && !clarificationQuestion.isNullOrBlank()) {
+                val normalized = normalizeQuestion(clarificationQuestion)
+                if (normalized.length >= 6) candidates.add(normalized)
+            }
+
+            val contextualFallbacks = when {
+                responseLanguage.equals("Spanish", ignoreCase = true) -> listOf(
+                    "¿Qué suposición o paso previo debo aclarar primero sobre $cleanTopic?",
+                    "¿Cómo se diferencia $cleanTopic de conceptos relacionados como $keyConcept en $cleanSubject?",
+                    "¿Puedes darme un ejemplo paso a paso donde $cleanTopic se aplique en la práctica?"
+                )
+                else -> buildList {
+                    if (isAmbiguous) {
+                        add("Which aspect of $cleanTopic should we focus on first given this conversation?")
+                    }
+                    if (keyConcept != cleanTopic) {
+                        add("How does $keyConcept directly influence or connect to $cleanTopic?")
+                    } else {
+                        add("What prerequisite idea in $cleanSubject is essential before applying $cleanTopic?")
+                    }
+                    if (intent.isNotBlank() && !intent.contains("Offline", ignoreCase = true) && intent.length <= 80) {
+                        add("Can you walk through an edge case or concrete example illustrating $cleanTopic?")
+                    } else {
+                        add("What is a concrete step-by-step example or edge case for $cleanTopic?")
+                    }
+                    add("What common misconception about $cleanTopic often confuses learners in $cleanSubject?")
+                }
+            }
+
+            (contextualFallbacks + smartReplies).forEach { q ->
+                val normalized = normalizeQuestion(q)
+                if (normalized.length >= 6) candidates.add(normalized)
+            }
+
+            val finalPool = candidates
+                .distinctBy { it.lowercase() }
+                .take(3)
+                .toMutableList()
+
+            val safetyPadding = listOf(
+                "What prerequisite context in $cleanSubject explains why $cleanTopic works this way?",
+                "How does $cleanTopic behave in a real-world scenario?",
+                "What subtle pitfall should I watch out for with $cleanTopic?"
+            )
+            for (pad in safetyPadding) {
+                if (finalPool.size >= 3) break
+                val normalized = normalizeQuestion(pad)
+                if (finalPool.none { it.equals(normalized, ignoreCase = true) }) {
+                    finalPool.add(normalized)
+                }
+            }
+            return finalPool.take(3)
         }
         fun defaultVerificationSourcesForTopic(
             subject: String,

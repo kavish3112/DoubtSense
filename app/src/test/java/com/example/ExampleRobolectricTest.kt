@@ -2,6 +2,7 @@ package com.example
 
 import android.content.Context
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.Modifier
@@ -19,6 +20,7 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeLeft
 import androidx.compose.ui.test.swipeUp
@@ -1461,19 +1463,20 @@ class ExampleRobolectricTest {
     // CSV export triggers share chooser and Toast confirmation
     val exportsDir = java.io.File(app.cacheDir, "exports")
     exportsDir.deleteRecursively()
-    Shadows.shadowOf(app).clearNextStartedActivities()
-    hostActivity?.let { Shadows.shadowOf(it).clearNextStartedActivities() }
-    org.robolectric.shadows.ShadowToast.reset()
     composeTestRule.onNodeWithTag("settings_list")
       .performScrollToNode(hasTestTag("settings_export_csv_button"))
     composeTestRule.onNodeWithTag("settings_export_csv_button")
       .performScrollTo()
-      .performClick()
+    composeTestRule.waitForIdle()
+    Shadows.shadowOf(app).clearNextStartedActivities()
+    hostActivity?.let { Shadows.shadowOf(it).clearNextStartedActivities() }
+    org.robolectric.shadows.ShadowToast.reset()
+    composeTestRule.onNodeWithTag("settings_export_csv_button").performClick()
     composeTestRule.waitUntil(timeoutMillis = 8_000L) {
       Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
-      org.robolectric.shadows.ShadowToast.getTextOfLatestToast() != null ||
-        Shadows.shadowOf(app).peekNextStartedActivity() != null ||
-        hostActivity?.let { Shadows.shadowOf(it).peekNextStartedActivity() } != null
+      org.robolectric.shadows.ShadowToast.getTextOfLatestToast() != null &&
+        (Shadows.shadowOf(app).peekNextStartedActivity() != null ||
+          hostActivity?.let { Shadows.shadowOf(it).peekNextStartedActivity() } != null)
     }
 
     val toastText = org.robolectric.shadows.ShadowToast.getTextOfLatestToast()
@@ -1488,11 +1491,17 @@ class ExampleRobolectricTest {
     val csvFiles = exportsDir.listFiles { _, name -> name.endsWith(".csv") } ?: emptyArray()
     assertTrue("Expected generated .csv file in cacheDir/exports", csvFiles.isNotEmpty())
     assertTrue(csvFiles.first().readText(Charsets.UTF_8).contains("Explain HTTP/3"))
+
+    app.getSharedPreferences("doubtsense_prefs", Context.MODE_PRIVATE).edit().clear().apply()
+    com.example.util.AppPreferencesManager.init(app)
   }
 
   @Test
   fun `historyScreen pins favorites displays confidence badge filters 7d and tags and exports CSV`() = kotlinx.coroutines.runBlocking {
     val app = ApplicationProvider.getApplicationContext<Application>()
+    app.getSharedPreferences("doubtsense_prefs", Context.MODE_PRIVATE).edit().clear().apply()
+    com.example.util.AppPreferencesManager.init(app)
+    com.example.data.local.OfflineResponseCache.clearCache(app)
     val repo = ListeningStateManager.getRepository(app)
     repo.clearAll()
 
@@ -1532,6 +1541,15 @@ class ExampleRobolectricTest {
       }
     }
 
+    composeTestRule.waitUntil(timeoutMillis = 8_000L) {
+      Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+      try {
+        composeTestRule.onNodeWithTag("tab_doubts").assertTextContains("(2)", substring = true)
+        true
+      } catch (_: AssertionError) {
+        false
+      }
+    }
     composeTestRule.onNodeWithTag("tab_doubts").performClick()
     composeTestRule.waitUntil(timeoutMillis = 8_000L) {
       Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
@@ -2256,6 +2274,8 @@ class ExampleRobolectricTest {
     composeTestRule.onNodeWithTag("history_tag_chip_all").performScrollTo().performClick()
     composeTestRule.waitForIdle()
     composeTestRule.onNodeWithTag("session_card_$workSessionId").assertExists()
+    composeTestRule.onNodeWithTag("sessions_lazy_column")
+      .performScrollToNode(hasTestTag("session_card_$personalSessionId"))
     composeTestRule.onNodeWithTag("session_card_$personalSessionId").assertExists()
   }
 
@@ -2970,6 +2990,8 @@ class ExampleRobolectricTest {
     val app = ApplicationProvider.getApplicationContext<Application>()
     app.getSharedPreferences("doubtsense_prefs", Context.MODE_PRIVATE).edit().clear().apply()
     com.example.util.AppPreferencesManager.init(app)
+    com.example.data.local.OfflineResponseCache.clearCache(app)
+    kotlinx.coroutines.runBlocking { ListeningStateManager.getRepository(app).clearAll() }
 
     // 1. Dashboard & History Cloud Sync UI pills/cards
     composeTestRule.setContent {
@@ -3020,6 +3042,1643 @@ class ExampleRobolectricTest {
     composeTestRule.waitForIdle()
     assertFalse(com.example.util.AppPreferencesManager.autoCloudSyncEnabled.value)
   }
+
+  @Test
+  @Config(sdk = [34], qualifiers = "w411dp-h915dp")
+  fun `dashboardScreen displays inline flagged doubt segments, floating summary panel, and 3 tappable clarification questions`(): Unit = kotlinx.coroutines.runBlocking {
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    app.getSharedPreferences("doubtsense_prefs", Context.MODE_PRIVATE).edit().clear().apply()
+    com.example.util.AppPreferencesManager.init(app)
+    ListeningStateManager.clearTranscript()
+    ListeningStateManager.setAutoReadAloud(false)
+
+    val repo = ListeningStateManager.getRepository(app)
+    repo.clearAll()
+
+    composeTestRule.setContent {
+      MyApplicationTheme {
+        com.example.ui.DoubtSenseApp(initialDestination = com.example.ui.AppDestination.CONVERSATION)
+      }
+    }
+
+    composeTestRule.waitUntil(timeoutMillis = 6_000L) {
+      Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+      try {
+        composeTestRule.onNodeWithTag("dashboard_lazy_column")
+          .performScrollToNode(hasTestTag("live_transcript_card"))
+        true
+      } catch (_: Throwable) {
+        false
+      }
+    }
+
+    // 1. Submit a multi-clause doubt utterance; only the doubt clause should be flagged
+    ListeningStateManager.onUtteranceFinalized(
+      utterance = "We covered basic heat transfer earlier, wait why does warm air actually rise?",
+      context = app,
+      isExplicitQuery = true
+    )
+
+    composeTestRule.waitUntil(timeoutMillis = 8_000L) {
+      Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+      ListeningStateManager.liveDoubtAlert.value != null &&
+        ListeningStateManager.threadDoubts.value.isNotEmpty() &&
+        !ListeningStateManager.isAnalyzing.value
+    }
+
+    val firstAlert = ListeningStateManager.liveDoubtAlert.value!!
+    assertTrue(firstAlert.flaggedSegments.isNotEmpty())
+    assertEquals(3, firstAlert.clarificationQuestions.size)
+
+    composeTestRule.onNodeWithTag("dashboard_lazy_column")
+      .performScrollToNode(hasTestTag("live_transcript_card"))
+    composeTestRule.waitForIdle()
+
+    // Inline flagged segment badge inside the chat turn
+    composeTestRule.onNodeWithTag("chat_turn_flagged_segments_${firstAlert.turnId}", useUnmergedTree = true)
+      .assertExists()
+    composeTestRule.onNodeWithTag("chat_turn_flagged_segment_text_${firstAlert.turnId}", useUnmergedTree = true)
+      .assertExists()
+      .assertTextContains("warm air", substring = true, ignoreCase = true)
+
+    // 2. Floating summary pill appears on compact phone viewport and opens the floating thread doubts summary panel
+    composeTestRule.onNodeWithTag("thread_doubts_floating_pill").assertIsDisplayed().performClick()
+    composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+      Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+      try {
+        composeTestRule.onNodeWithTag("thread_doubts_floating_panel").assertIsDisplayed()
+        true
+      } catch (_: AssertionError) {
+        false
+      }
+    }
+    composeTestRule.onNodeWithTag("thread_doubt_item_${firstAlert.doubtId}").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("thread_doubt_segment_${firstAlert.doubtId}").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("close_thread_doubts_panel").performClick()
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithTag("thread_doubts_floating_panel").assertDoesNotExist()
+
+    // 3. Three AI-suggested clarification questions appear in chat; tapping one asks it immediately in the thread
+    composeTestRule.onNodeWithTag("dashboard_lazy_column")
+      .performScrollToNode(hasTestTag("clarification_questions_panel"))
+    composeTestRule.onNodeWithTag("clarification_question_chip_0").assertExists()
+    composeTestRule.onNodeWithTag("clarification_question_chip_1").assertExists()
+    composeTestRule.onNodeWithTag("clarification_question_chip_2").assertExists()
+
+    val tappedQuestion = firstAlert.clarificationQuestions.first()
+    composeTestRule.onNodeWithTag("clarification_question_chip_0").performScrollTo().performClick()
+
+    composeTestRule.waitUntil(timeoutMillis = 8_000L) {
+      Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+      ListeningStateManager.liveChatTurns.value.size >= 2 &&
+        ListeningStateManager.threadDoubts.value.size >= 2 &&
+        !ListeningStateManager.isAnalyzing.value
+    }
+
+    assertTrue(
+      ListeningStateManager.liveChatTurns.value.any { it.text == tappedQuestion }
+    )
+    assertEquals(2, ListeningStateManager.threadDoubts.value.size)
+    ListeningStateManager.clearTranscript()
+  }
+
+  @Test
+  @Config(sdk = [34], qualifiers = "w840dp-h900dp")
+  fun `dashboardScreen docks thread doubts side panel on wide tablet layout`(): Unit = kotlinx.coroutines.runBlocking {
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    app.getSharedPreferences("doubtsense_prefs", Context.MODE_PRIVATE).edit().clear().apply()
+    com.example.util.AppPreferencesManager.init(app)
+    ListeningStateManager.clearTranscript()
+    ListeningStateManager.setAutoReadAloud(false)
+
+    val repo = ListeningStateManager.getRepository(app)
+    repo.clearAll()
+
+    composeTestRule.setContent {
+      MyApplicationTheme {
+        com.example.ui.screens.DashboardScreen(onNavigateToHistory = {})
+      }
+    }
+
+    ListeningStateManager.onUtteranceFinalized(
+      utterance = "How does ATP synthase actually create energy from the proton gradient?",
+      context = app,
+      isExplicitQuery = true
+    )
+
+    composeTestRule.waitUntil(timeoutMillis = 8_000L) {
+      Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+      ListeningStateManager.threadDoubts.value.isNotEmpty() && !ListeningStateManager.isAnalyzing.value
+    }
+
+    val entry = ListeningStateManager.threadDoubts.value.first()
+    composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+      Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+      try {
+        composeTestRule.onNodeWithTag("thread_doubts_side_panel").assertIsDisplayed()
+        true
+      } catch (_: AssertionError) {
+        false
+      }
+    }
+    composeTestRule.onNodeWithTag("thread_doubt_item_${entry.doubt.id}").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("thread_doubts_floating_pill").assertDoesNotExist()
+    ListeningStateManager.clearTranscript()
+  }
+
+  @Test
+  @Config(sdk = [34], qualifiers = "w411dp-h915dp")
+  fun `dashboardScreen shareExport button generates copyable conversation summary with user statements and AI doubts`(): Unit = kotlinx.coroutines.runBlocking {
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    app.getSharedPreferences("doubtsense_prefs", Context.MODE_PRIVATE).edit().clear().apply()
+    com.example.util.AppPreferencesManager.init(app)
+    ListeningStateManager.clearTranscript()
+    ListeningStateManager.setAutoReadAloud(false)
+
+    val repo = ListeningStateManager.getRepository(app)
+    repo.clearAll()
+
+    composeTestRule.setContent {
+      MyApplicationTheme {
+        com.example.ui.DoubtSenseApp(initialDestination = com.example.ui.AppDestination.CONVERSATION)
+      }
+    }
+
+    ListeningStateManager.onUtteranceFinalized(
+      utterance = "Today we are reviewing cellular respiration in class.",
+      context = app
+    )
+    ListeningStateManager.onUtteranceFinalized(
+      utterance = "Wait, how does ATP synthase actually create energy from the proton gradient?",
+      context = app,
+      isExplicitQuery = true
+    )
+
+    composeTestRule.waitUntil(timeoutMillis = 8_000L) {
+      Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+      ListeningStateManager.threadDoubts.value.isNotEmpty() && !ListeningStateManager.isAnalyzing.value
+    }
+
+    composeTestRule.onNodeWithTag("dashboard_lazy_column")
+      .performScrollToNode(hasTestTag("export_session_button"))
+    composeTestRule.onNodeWithTag("export_session_button")
+      .assertTextContains("Share/Export")
+      .performClick()
+
+    composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+      Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+      try {
+        composeTestRule.onNodeWithTag("conversation_summary_export_dialog").assertIsDisplayed()
+        true
+      } catch (_: AssertionError) {
+        false
+      }
+    }
+
+    val previewNode = composeTestRule.onNodeWithTag("conversation_summary_preview_text")
+    previewNode.assertExists()
+    previewNode.assertTextContains("Today we are reviewing cellular respiration in class.", substring = true)
+    previewNode.assertTextContains("AI-IDENTIFIED DOUBTS:", substring = true)
+    previewNode.assertTextContains("ATP Synthase", substring = true, ignoreCase = true)
+
+    // Switch to Markdown format and verify headers update
+    composeTestRule.onNodeWithTag("summary_style_markdown_chip").performClick()
+    composeTestRule.waitForIdle()
+    previewNode.assertTextContains("## User Statements", substring = true)
+    previewNode.assertTextContains("## AI-Identified Doubts", substring = true)
+
+    // Copy Summary writes formatted text to system clipboard
+    val clipboard = app.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+    composeTestRule.onNodeWithTag("copy_conversation_summary_button").performClick()
+    composeTestRule.waitForIdle()
+    val clipText = clipboard.primaryClip?.getItemAt(0)?.text?.toString().orEmpty()
+    assertTrue(clipText.contains("Today we are reviewing cellular respiration in class."))
+    assertTrue(clipText.contains("## AI-Identified Doubts"))
+    composeTestRule.onNodeWithTag("copy_conversation_summary_button").assertTextContains("Copied!")
+
+    // Share Text launches Android ACTION_CHOOSER for text/plain
+    val shadowApp = Shadows.shadowOf(app)
+    shadowApp.clearNextStartedActivities()
+    composeTestRule.onNodeWithTag("share_conversation_summary_button").performClick()
+    composeTestRule.waitForIdle()
+
+    val chooser = shadowApp.nextStartedActivity
+    assertNotNull("Expected share chooser Intent for conversation summary", chooser)
+    assertEquals(android.content.Intent.ACTION_CHOOSER, chooser!!.action)
+    val sendIntent = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+      chooser.getParcelableExtra(android.content.Intent.EXTRA_INTENT, android.content.Intent::class.java)
+    } else {
+      @Suppress("DEPRECATION")
+      chooser.getParcelableExtra(android.content.Intent.EXTRA_INTENT)
+    }
+    assertNotNull(sendIntent)
+    assertEquals("text/plain", sendIntent!!.type)
+    assertTrue(
+      sendIntent.getStringExtra(android.content.Intent.EXTRA_TEXT)
+        .orEmpty()
+        .contains("Today we are reviewing cellular respiration in class.")
+    )
+
+    composeTestRule.onNodeWithTag("close_conversation_summary_dialog").performClick()
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithTag("conversation_summary_export_dialog").assertDoesNotExist()
+    ListeningStateManager.clearTranscript()
+  }
+
+  @Test
+  @Config(sdk = [34], qualifiers = "w411dp-h915dp")
+  fun `historyScreen search bar filters conversation list by keyword and identified doubt`(): Unit = kotlinx.coroutines.runBlocking {
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    app.getSharedPreferences("doubtsense_prefs", Context.MODE_PRIVATE).edit().clear().apply()
+    com.example.util.AppPreferencesManager.init(app)
+
+    val repo = ListeningStateManager.getRepository(app)
+    repo.clearAll()
+
+    val now = System.currentTimeMillis()
+    val s1Id = repo.saveSession(
+      com.example.data.model.ConversationSession(
+        startTime = now - 60_000L,
+        endTime = now - 30_000L,
+        title = "Afternoon Review",
+        category = "Science",
+        transcriptPreview = "We talked about chapter four experiments",
+        doubtCount = 1
+      )
+    )
+    val s2Id = repo.saveSession(
+      com.example.data.model.ConversationSession(
+        startTime = now - 120_000L,
+        endTime = now - 90_000L,
+        title = "Algorithm Prep",
+        category = "Computer Science",
+        transcriptPreview = "Comparing merge sort and quicksort",
+        doubtCount = 1
+      )
+    )
+    val d1Id = repo.saveDoubt(
+      DoubtItem(
+        sessionId = s1Id,
+        doubtSnippet = "Why does warm air rise?",
+        subject = "Physics",
+        topic = "Thermodynamics: Buoyancy",
+        importantConcepts = "Convection, Density",
+        quickAnswer = "Warm air expands and rises.",
+        detailedAnswer = "Thermal expansion reduces density.",
+        notificationSummary = "Convection lifts warm air"
+      )
+    )
+    repo.saveDoubt(
+      DoubtItem(
+        sessionId = s2Id,
+        doubtSnippet = "Why can quicksort be O(n^2)?",
+        subject = "Computer Science",
+        topic = "Quicksort Pivots",
+        importantConcepts = "Recursion",
+        quickAnswer = "Unbalanced partitions degrade complexity.",
+        detailedAnswer = "Skewed pivot choice causes n levels.",
+        notificationSummary = "Pivot balance matters"
+      )
+    )
+
+    composeTestRule.setContent {
+      MyApplicationTheme {
+        com.example.ui.screens.HistoryScreen()
+      }
+    }
+
+    composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+      Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+      try {
+        composeTestRule.onNodeWithTag("session_card_$s1Id").assertExists()
+        composeTestRule.onNodeWithTag("session_card_$s2Id").assertExists()
+        true
+      } catch (_: AssertionError) {
+        false
+      }
+    }
+
+    // Search by identified doubt topic/concept not present in session title or transcript preview
+    composeTestRule.onNodeWithTag("history_search_input").performTextInput("Buoyancy")
+    composeTestRule.waitForIdle()
+
+    composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+      Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+      try {
+        composeTestRule.onNodeWithTag("session_card_$s1Id").assertExists()
+        composeTestRule.onNodeWithTag("session_card_$s2Id").assertDoesNotExist()
+        true
+      } catch (_: AssertionError) {
+        false
+      }
+    }
+    composeTestRule.onNodeWithTag("session_doubt_pill_${s1Id}_$d1Id").assertExists()
+    composeTestRule.onNodeWithTag("search_scope_doubts").performClick()
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithTag("session_card_$s1Id").assertExists()
+
+    // Clear search and search by transcript keyword
+    composeTestRule.onNodeWithTag("clear_search_query_button").performClick()
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithTag("history_search_input").performTextInput("merge sort")
+    composeTestRule.waitForIdle()
+
+    composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+      Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+      try {
+        composeTestRule.onNodeWithTag("session_card_$s2Id").assertExists()
+        composeTestRule.onNodeWithTag("session_card_$s1Id").assertDoesNotExist()
+        true
+      } catch (_: AssertionError) {
+        false
+      }
+    }
+  }
+
+  @Test
+  @Config(sdk = [34], qualifiers = "w411dp-h915dp")
+  fun `custom app nickname wakes app and launches DoubtSense on spoken phrase`(): Unit = kotlinx.coroutines.runBlocking {
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    app.getSharedPreferences("doubtsense_prefs", Context.MODE_PRIVATE).edit().clear().apply()
+    com.example.util.AppPreferencesManager.init(app)
+    ListeningStateManager.clearTranscript()
+    ListeningStateManager.dismissWakeActivationBanner()
+    ListeningStateManager.setAutoReadAloud(false)
+
+    // 1. Configure custom nickname in SettingsScreen
+    composeTestRule.setContent {
+      MyApplicationTheme {
+        SettingsScreen()
+      }
+    }
+    composeTestRule.onNodeWithTag("settings_list")
+      .performScrollToNode(hasTestTag("wake_word_settings_card"))
+    composeTestRule.onNodeWithTag("wake_nickname_input").performTextReplacement("Jarvis")
+    composeTestRule.onNodeWithTag("save_wake_nickname_button").performClick()
+    composeTestRule.waitForIdle()
+    assertEquals("Jarvis", com.example.util.AppPreferencesManager.wakeNickname.value)
+
+    // 2. Enable wake word and verify calling the nickname launches MainActivity and activates app
+    com.example.util.AppPreferencesManager.setWakeWordEnabled(app, true)
+    val shadowApp = Shadows.shadowOf(app)
+    shadowApp.clearNextStartedActivities()
+
+    val handled = ListeningStateManager.checkAndHandleWakeUtterance(
+      utterance = "Hey Jarvis, why does warm air rise?",
+      context = app,
+      isPartial = false
+    )
+    assertTrue(handled)
+
+    val launched = shadowApp.nextStartedActivity
+    assertNotNull("Expected calling nickname to launch MainActivity", launched)
+    assertEquals(com.example.MainActivity::class.java.name, launched!!.component?.className)
+    assertTrue(launched.getBooleanExtra(com.example.MainActivity.EXTRA_WAKE_WORD_TRIGGERED, false))
+    assertEquals("Jarvis", launched.getStringExtra(com.example.MainActivity.EXTRA_WAKE_NICKNAME))
+    assertEquals("why does warm air rise?", launched.getStringExtra(com.example.MainActivity.EXTRA_WAKE_INLINE_QUERY))
+
+    val banner = ListeningStateManager.wakeActivationBanner.value
+    assertNotNull(banner)
+    assertEquals("Jarvis", banner!!.nickname)
+    assertEquals("why does warm air rise?", banner.inlineCommand)
+
+    composeTestRule.waitUntil(timeoutMillis = 8_000L) {
+      Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+      !ListeningStateManager.isAnalyzing.value && ListeningStateManager.threadDoubts.value.isNotEmpty()
+    }
+    assertTrue(
+      ListeningStateManager.liveChatTurns.value.any { it.text.contains("why does warm air rise?") }
+    )
+    ListeningStateManager.dismissWakeActivationBanner()
+    ListeningStateManager.clearTranscript()
+  }
+
+  @Test
+  @Config(sdk = [34], qualifiers = "w411dp-h915dp")
+  fun `dashboardScreen displays wake nickname pill and dismissible wake activation banner`() {
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    app.getSharedPreferences("doubtsense_prefs", Context.MODE_PRIVATE).edit().clear().apply()
+    com.example.util.AppPreferencesManager.init(app)
+    com.example.util.AppPreferencesManager.setWakeNickname(app, "Nova")
+    com.example.util.AppPreferencesManager.setWakeWordEnabled(app, true)
+    ListeningStateManager.clearTranscript()
+    ListeningStateManager.handleWakeLaunchInApp(app, "", "Nova")
+
+    var settingsTapped = false
+    composeTestRule.setContent {
+      MyApplicationTheme {
+        com.example.ui.screens.DashboardScreen(
+          onNavigateToHistory = {},
+          onNavigateToSettings = { settingsTapped = true }
+        )
+      }
+    }
+
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithTag("dashboard_wake_nickname_pill").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("wake_activation_banner").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("wake_banner_title").assertTextContains("Awakened by \"Nova\"", substring = true)
+
+    composeTestRule.onNodeWithTag("dismiss_wake_banner").performClick()
+    composeTestRule.waitForIdle()
+    org.junit.Assert.assertNull(ListeningStateManager.wakeActivationBanner.value)
+
+    composeTestRule.onNodeWithTag("dashboard_wake_nickname_pill").performClick()
+    composeTestRule.waitForIdle()
+    assertTrue(settingsTapped)
+  }
+
+  @Test
+  @Config(sdk = [34], qualifiers = "w411dp-h915dp")
+  fun `wakeWordStandby plays subtle start and stop sound effects without duplicates and respects toggle`() {
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    app.getSharedPreferences("doubtsense_prefs", Context.MODE_PRIVATE).edit().clear().apply()
+    com.example.util.AppPreferencesManager.init(app)
+    com.example.util.AppPreferencesManager.setWakeWordEnabled(app, true)
+    com.example.util.AppPreferencesManager.setWakeSoundFeedbackEnabled(app, true)
+    com.example.audio.WakeSoundEffectPlayer.clearHistoryForTesting()
+    ListeningStateManager.resetWakeCooldownForTesting()
+    Shadows.shadowOf(app).grantPermissions(android.Manifest.permission.RECORD_AUDIO)
+
+    // Ensure clean starting state
+    ListeningStateManager.stopWakeWordStandby(app, playStopCue = false)
+    com.example.audio.WakeSoundEffectPlayer.clearHistoryForTesting()
+
+    // Start standby -> emits START_LISTENING once
+    ListeningStateManager.startWakeWordStandby(app)
+    assertTrue(ListeningStateManager.wakeStandbyActive.value)
+    assertEquals(
+      listOf(com.example.audio.WakeSoundCue.START_LISTENING),
+      com.example.audio.WakeSoundEffectPlayer.recentSoundHistory.value
+    )
+
+    // Re-syncing standby while already active must NOT replay START_LISTENING
+    ListeningStateManager.startWakeWordStandby(app)
+    assertEquals(
+      listOf(com.example.audio.WakeSoundCue.START_LISTENING),
+      com.example.audio.WakeSoundEffectPlayer.recentSoundHistory.value
+    )
+
+    // Stop standby -> emits STOP_LISTENING once
+    ListeningStateManager.stopWakeWordStandby(app)
+    assertFalse(ListeningStateManager.wakeStandbyActive.value)
+    assertEquals(
+      listOf(
+        com.example.audio.WakeSoundCue.START_LISTENING,
+        com.example.audio.WakeSoundCue.STOP_LISTENING
+      ),
+      com.example.audio.WakeSoundEffectPlayer.recentSoundHistory.value
+    )
+
+    // When sound toggle is turned off, start/stop does not record sound cues
+    com.example.util.AppPreferencesManager.setWakeSoundFeedbackEnabled(app, false)
+    com.example.audio.WakeSoundEffectPlayer.clearHistoryForTesting()
+    ListeningStateManager.startWakeWordStandby(app)
+    ListeningStateManager.stopWakeWordStandby(app)
+    assertTrue(com.example.audio.WakeSoundEffectPlayer.recentSoundHistory.value.isEmpty())
+
+    com.example.util.AppPreferencesManager.setWakeSoundFeedbackEnabled(app, true)
+  }
+
+  @Test
+  @Config(sdk = [34], qualifiers = "w411dp-h915dp")
+  fun `settingsScreen wake sound switch and test wake button emit sound cues and multi-hypothesis wakes app`() {
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    app.getSharedPreferences("doubtsense_prefs", Context.MODE_PRIVATE).edit().clear().apply()
+    com.example.util.AppPreferencesManager.init(app)
+    com.example.util.AppPreferencesManager.setWakeSoundFeedbackEnabled(app, true)
+    com.example.audio.WakeSoundEffectPlayer.clearHistoryForTesting()
+    ListeningStateManager.resetWakeCooldownForTesting()
+    ListeningStateManager.clearTranscript()
+    ListeningStateManager.dismissWakeActivationBanner()
+    ListeningStateManager.setAutoReadAloud(false)
+
+    composeTestRule.setContent {
+      MyApplicationTheme {
+        SettingsScreen()
+      }
+    }
+
+    composeTestRule.onNodeWithTag("settings_list")
+      .performScrollToNode(hasTestTag("wake_sound_feedback_switch"))
+
+    // Toggle sound feedback OFF then back ON
+    composeTestRule.onNodeWithTag("wake_sound_feedback_switch").performClick()
+    composeTestRule.waitForIdle()
+    assertFalse(com.example.util.AppPreferencesManager.wakeSoundFeedbackEnabled.value)
+
+    composeTestRule.onNodeWithTag("settings_list")
+      .performScrollToNode(hasTestTag("wake_sound_feedback_switch"))
+    composeTestRule.onNodeWithTag("wake_sound_feedback_switch").performClick()
+    composeTestRule.waitForIdle()
+    assertTrue(com.example.util.AppPreferencesManager.wakeSoundFeedbackEnabled.value)
+    assertEquals(
+      com.example.audio.WakeSoundCue.START_LISTENING,
+      com.example.audio.WakeSoundEffectPlayer.lastSoundEvent.value?.cue
+    )
+
+    // Save nickname "Atlas" and tap Test Wake Phrase
+    composeTestRule.onNodeWithTag("settings_list")
+      .performScrollToNode(hasTestTag("wake_nickname_input"))
+    composeTestRule.onNodeWithTag("wake_nickname_input").performTextReplacement("Atlas")
+    composeTestRule.onNodeWithTag("save_wake_nickname_button").performClick()
+    composeTestRule.waitForIdle()
+
+    composeTestRule.onNodeWithTag("settings_list")
+      .performScrollToNode(hasTestTag("test_wake_phrase_button"))
+    composeTestRule.onNodeWithTag("test_wake_phrase_button").performClick()
+    composeTestRule.waitForIdle()
+
+    assertEquals(
+      com.example.audio.WakeSoundCue.WAKE_ACTIVATED,
+      com.example.audio.WakeSoundEffectPlayer.lastSoundEvent.value?.cue
+    )
+    assertEquals("Atlas", ListeningStateManager.wakeActivationBanner.value?.nickname)
+
+    // Verify multi-hypothesis candidate wake matching triggers when primary STT hypothesis missed
+    ListeningStateManager.resetWakeCooldownForTesting()
+    val shadowApp = Shadows.shadowOf(app)
+    shadowApp.clearNextStartedActivities()
+    val candidateHandled = ListeningStateManager.checkAndHandleWakeUtteranceCandidates(
+      candidates = listOf("hey lattice", "hey atlas what is convection"),
+      context = app,
+      isPartial = false
+    )
+    assertTrue(candidateHandled)
+    val launched = shadowApp.nextStartedActivity
+    assertNotNull(launched)
+    assertEquals("what is convection", launched!!.getStringExtra(com.example.MainActivity.EXTRA_WAKE_INLINE_QUERY))
+
+    ListeningStateManager.dismissWakeActivationBanner()
+    ListeningStateManager.clearTranscript()
+  }
+
+  @Test
+  @Config(sdk = [34], qualifiers = "w411dp-h915dp")
+  fun `dashboardScreen displays visual pulsing animation when actively listening for wake word`() {
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    app.getSharedPreferences("doubtsense_prefs", Context.MODE_PRIVATE).edit().clear().apply()
+    com.example.util.AppPreferencesManager.init(app)
+    com.example.util.AppPreferencesManager.setWakeNickname(app, "Nova")
+    com.example.util.AppPreferencesManager.setWakeWordEnabled(app, false)
+    com.example.util.AppPreferencesManager.setWakeSoundFeedbackEnabled(app, true)
+    com.example.audio.WakeSoundEffectPlayer.clearHistoryForTesting()
+    ListeningStateManager.stopWakeWordStandby(app, playStopCue = false)
+    ListeningStateManager.dismissWakeActivationBanner()
+    ListeningStateManager.clearTranscript()
+    Shadows.shadowOf(app).grantPermissions(android.Manifest.permission.RECORD_AUDIO)
+
+    composeTestRule.setContent {
+      MyApplicationTheme {
+        com.example.ui.screens.DashboardScreen(
+          onNavigateToHistory = {},
+          onNavigateToSettings = {}
+        )
+      }
+    }
+
+    composeTestRule.waitForIdle()
+    // Initially wake word listener is off -> pulsing animation rings and LIVE badge must not appear
+    composeTestRule.onNodeWithTag("wake_listening_pulse_orb", useUnmergedTree = true).assertExists()
+    composeTestRule.onNodeWithTag("wake_word_pulse_rings", useUnmergedTree = true).assertDoesNotExist()
+    composeTestRule.onNodeWithTag("wake_pulse_live_badge", useUnmergedTree = true).assertDoesNotExist()
+    composeTestRule.onNodeWithTag("hero_wake_pulse_canvas").assertDoesNotExist()
+    composeTestRule.onNodeWithTag("hero_listening_headline").assertTextContains("Microphone Idle")
+
+    // Tap Enable Wake on main screen -> starts wake standby + audio chime + visual pulsing animation
+    composeTestRule.onNodeWithTag("dashboard_wake_toggle_button").performClick()
+    composeTestRule.waitForIdle()
+
+    assertTrue(com.example.util.AppPreferencesManager.wakeWordEnabled.value)
+    assertTrue(ListeningStateManager.wakeStandbyActive.value)
+    composeTestRule.onNodeWithTag("wake_word_pulse_rings", useUnmergedTree = true).assertExists()
+    composeTestRule.onNodeWithTag("wake_pulse_live_badge", useUnmergedTree = true).assertIsDisplayed()
+    composeTestRule.onNodeWithTag("dashboard_wake_nickname_pill")
+      .assertTextContains("Listening for \"Nova\"", substring = true)
+    composeTestRule.onNodeWithTag("hero_listening_headline")
+      .assertTextContains("Listening for \"Nova\"...", substring = true)
+    composeTestRule.onNodeWithTag("hero_wake_pulse_canvas").assertExists()
+    composeTestRule.onNodeWithTag("waveform_visualizer_status")
+      .assertTextContains("WAKE LISTENING", substring = true)
+    assertEquals(
+      com.example.audio.WakeSoundCue.START_LISTENING,
+      com.example.audio.WakeSoundEffectPlayer.lastSoundEvent.value?.cue
+    )
+
+    // Tap Wake On to turn off -> pulsing rings and LIVE badge disappear cleanly + stop chime plays
+    composeTestRule.onNodeWithTag("dashboard_wake_toggle_button").performClick()
+    composeTestRule.waitForIdle()
+
+    assertFalse(com.example.util.AppPreferencesManager.wakeWordEnabled.value)
+    assertFalse(ListeningStateManager.wakeStandbyActive.value)
+    composeTestRule.onNodeWithTag("wake_word_pulse_rings", useUnmergedTree = true).assertDoesNotExist()
+    composeTestRule.onNodeWithTag("wake_pulse_live_badge", useUnmergedTree = true).assertDoesNotExist()
+    composeTestRule.onNodeWithTag("hero_wake_pulse_canvas").assertDoesNotExist()
+    composeTestRule.onNodeWithTag("hero_listening_headline").assertTextContains("Microphone Idle")
+    assertEquals(
+      com.example.audio.WakeSoundCue.STOP_LISTENING,
+      com.example.audio.WakeSoundEffectPlayer.lastSoundEvent.value?.cue
+    )
+  }
+
+  @Test
+  @Config(sdk = [34], qualifiers = "w411dp-h915dp")
+  fun `answerEngineScreen lockScreen continuous mic switch activates Answers listening and submits spoken doubt`(): Unit = kotlinx.coroutines.runBlocking {
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    app.getSharedPreferences("doubtsense_prefs", Context.MODE_PRIVATE).edit().clear().apply()
+    com.example.util.AppPreferencesManager.init(app)
+    ListeningStateManager.clearTranscript()
+    ListeningStateManager.stopAnswerSectionListening(app, playStopCue = false)
+    ListeningStateManager.stopWakeWordStandby(app, playStopCue = false)
+    ListeningStateManager.setAutoReadAloud(false)
+    Shadows.shadowOf(app).grantPermissions(android.Manifest.permission.RECORD_AUDIO)
+
+    val viewModel = com.example.ui.viewmodel.AnswerEngineViewModel(app)
+    composeTestRule.setContent {
+      MyApplicationTheme {
+        com.example.ui.screens.AnswerEngineScreen(viewModel = viewModel)
+      }
+    }
+    composeTestRule.waitForIdle()
+
+    composeTestRule.onNodeWithTag("answer_engine_screen")
+      .performScrollToNode(hasTestTag("answer_lockscreen_mic_card"))
+    composeTestRule.onNodeWithTag("answer_lockscreen_mic_card").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("answer_section_choice_row").assertIsDisplayed()
+
+    // Toggle continuous lock-screen Answer mic ON
+    composeTestRule.onNodeWithTag("answer_continuous_mic_switch").performClick()
+    composeTestRule.waitForIdle()
+
+    assertTrue(ListeningStateManager.answerMicActive.value)
+    assertEquals(com.example.util.VoiceTargetSection.ANSWERS, ListeningStateManager.activeMicSection.value)
+    assertEquals(com.example.util.VoiceTargetSection.ANSWERS, com.example.util.AppPreferencesManager.preferredVoiceSection.value)
+    composeTestRule.onNodeWithTag("answer_lockscreen_active_badge").performScrollTo().assertIsDisplayed()
+    composeTestRule.onNodeWithTag("answer_engine_lockscreen_visualizer").performScrollTo().assertIsDisplayed()
+    composeTestRule.onNodeWithTag("answer_engine_pulse_rings").assertDoesNotExist()
+
+    // Simulate spoken question arriving while Answer lock-screen mic is active
+    composeTestRule.runOnUiThread {
+      ListeningStateManager.onAnswerSectionUtteranceFinalized("Why does warm air rise?", app)
+    }
+
+    composeTestRule.waitUntil(timeoutMillis = 8_000L) {
+      Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+      viewModel.uiState.value is com.example.ui.viewmodel.AnswerEngineUiState.Success
+    }
+    val success = viewModel.uiState.value as com.example.ui.viewmodel.AnswerEngineUiState.Success
+    assertTrue(success.result.query.contains("warm air", ignoreCase = true))
+
+    // Toggle continuous Answer mic OFF
+    composeTestRule.onNodeWithTag("answer_engine_screen")
+      .performScrollToNode(hasTestTag("answer_continuous_mic_switch"))
+    composeTestRule.onNodeWithTag("answer_continuous_mic_switch").performClick()
+    composeTestRule.waitForIdle()
+    assertFalse(ListeningStateManager.answerMicActive.value)
+
+    // Switch preferred voice section to Live Sense via chip
+    composeTestRule.onNodeWithTag("answer_target_live_sense_chip").performScrollTo().performClick()
+    composeTestRule.waitForIdle()
+    assertEquals(com.example.util.VoiceTargetSection.LIVE_SENSE, com.example.util.AppPreferencesManager.preferredVoiceSection.value)
+    ListeningStateManager.clearTranscript()
+  }
+
+  @Test
+  @Config(sdk = [34], qualifiers = "w411dp-h915dp")
+  fun `locked screen nickname call opens Answers with query and Settings controls lock screen and section choice`() {
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    app.getSharedPreferences("doubtsense_prefs", Context.MODE_PRIVATE).edit().clear().apply()
+    com.example.util.AppPreferencesManager.init(app)
+    com.example.util.AppPreferencesManager.setWakeNickname(app, "Nova")
+    com.example.util.AppPreferencesManager.setWakeWordEnabled(app, true)
+    com.example.util.AppPreferencesManager.setLockScreenAccessEnabled(app, true)
+    ListeningStateManager.clearTranscript()
+    ListeningStateManager.dismissWakeActivationBanner()
+    ListeningStateManager.resetWakeCooldownForTesting()
+    ListeningStateManager.setAutoReadAloud(false)
+    Shadows.shadowOf(app).grantPermissions(android.Manifest.permission.RECORD_AUDIO)
+
+    // Simulate device currently on lock screen
+    val keyguardManager = app.getSystemService(Context.KEYGUARD_SERVICE) as android.app.KeyguardManager
+    Shadows.shadowOf(keyguardManager).setKeyguardLocked(true)
+
+    val shadowApp = Shadows.shadowOf(app)
+    shadowApp.clearNextStartedActivities()
+
+    // Speak nickname + section + question while phone is locked
+    val handled = ListeningStateManager.checkAndHandleWakeUtterance(
+      utterance = "Hey Nova, in answers what is entropy",
+      context = app,
+      isPartial = false
+    )
+    assertTrue(handled)
+
+    val launched = shadowApp.nextStartedActivity
+    assertNotNull("Expected lock-screen nickname call to launch MainActivity", launched)
+    assertEquals(com.example.MainActivity::class.java.name, launched!!.component?.className)
+    assertTrue(launched.getBooleanExtra(com.example.MainActivity.EXTRA_WAKE_WORD_TRIGGERED, false))
+    assertTrue(launched.getBooleanExtra(com.example.MainActivity.EXTRA_WAKE_FROM_LOCKED, false))
+    assertEquals("ANSWERS", launched.getStringExtra(com.example.MainActivity.EXTRA_WAKE_TARGET_SECTION))
+    assertEquals("what is entropy", launched.getStringExtra(com.example.MainActivity.EXTRA_WAKE_INLINE_QUERY))
+
+    val pendingQuery = ListeningStateManager.pendingAnswerQuery.value
+    assertNotNull(pendingQuery)
+    assertEquals("what is entropy", pendingQuery!!.query)
+    assertTrue(pendingQuery.fromLockScreen)
+    assertEquals(com.example.util.VoiceTargetSection.ANSWERS, ListeningStateManager.wakeActivationBanner.value?.targetSection)
+    assertEquals(true, ListeningStateManager.wakeActivationBanner.value?.fromLockScreen)
+
+    // Clear pending query before mounting DoubtSenseApp and verify voice command switches to Live Sense
+    ListeningStateManager.consumePendingAnswerQuery(pendingQuery.id)
+    composeTestRule.setContent {
+      MyApplicationTheme {
+        com.example.ui.DoubtSenseApp(initialDestination = com.example.ui.AppDestination.ANSWER_ENGINE)
+      }
+    }
+    composeTestRule.waitForIdle()
+
+    ListeningStateManager.resetWakeCooldownForTesting()
+    composeTestRule.runOnUiThread {
+      ListeningStateManager.checkAndHandleWakeUtterance(
+        utterance = "Hey Nova, switch to live sense",
+        context = app,
+        isPartial = false
+      )
+    }
+    composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+      Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+      try {
+        composeTestRule.onNodeWithTag("dashboard_voice_section_row").assertExists()
+        true
+      } catch (_: AssertionError) {
+        false
+      }
+    }
+    assertEquals(com.example.util.VoiceTargetSection.LIVE_SENSE, com.example.util.AppPreferencesManager.preferredVoiceSection.value)
+
+    // Verify SettingsScreen lock-screen toggle & section choice chips
+    composeTestRule.onNodeWithTag("nav_settings").performClick()
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithTag("settings_list")
+      .performScrollToNode(hasTestTag("wake_lockscreen_switch"))
+    composeTestRule.onNodeWithTag("settings_wake_section_answers").performClick()
+    composeTestRule.waitForIdle()
+    assertEquals(com.example.util.VoiceTargetSection.ANSWERS, com.example.util.AppPreferencesManager.preferredVoiceSection.value)
+
+    composeTestRule.onNodeWithTag("wake_lockscreen_switch").performClick()
+    composeTestRule.waitForIdle()
+    assertFalse(com.example.util.AppPreferencesManager.lockScreenAccessEnabled.value)
+
+    Shadows.shadowOf(keyguardManager).setKeyguardLocked(false)
+    ListeningStateManager.dismissWakeActivationBanner()
+    ListeningStateManager.clearTranscript()
+  }
+
+  @Test
+  @Config(sdk = [34], qualifiers = "w411dp-h915dp")
+  fun `settingsScreen powerSaver wakeSensitivity and all persisted options survive reinitialization`() {
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    app.getSharedPreferences("doubtsense_prefs", Context.MODE_PRIVATE).edit().clear().apply()
+    com.example.util.AppPreferencesManager.init(app)
+    ListeningStateManager.initRepository(app)
+    ListeningStateManager.setLastSpeechActivityForTesting(System.currentTimeMillis())
+
+    val keyguardManager = app.getSystemService(Context.KEYGUARD_SERVICE) as android.app.KeyguardManager
+    Shadows.shadowOf(keyguardManager).setKeyguardLocked(false)
+    ListeningStateManager.refreshWakePowerPolicy(app)
+
+    composeTestRule.setContent {
+      MyApplicationTheme {
+        SettingsScreen()
+      }
+    }
+    composeTestRule.waitForIdle()
+
+    // 1. Enable Power Saver mode and choose HIGH sensitivity -> capped to BALANCED while screen active
+    composeTestRule.onNodeWithTag("settings_list")
+      .performScrollToNode(hasTestTag("power_saver_switch"))
+    composeTestRule.onNodeWithTag("power_saver_switch").performScrollTo().performClick()
+    composeTestRule.waitForIdle()
+    assertTrue(com.example.util.AppPreferencesManager.powerSaverMode.value)
+
+    composeTestRule.onNodeWithTag("settings_list")
+      .performScrollToNode(hasTestTag("wake_sensitivity_chip_HIGH"))
+    composeTestRule.onNodeWithTag("wake_sensitivity_chip_HIGH").performScrollTo().performClick()
+    composeTestRule.waitForIdle()
+    assertEquals(
+      com.example.util.WakeSensitivityLevel.HIGH,
+      com.example.util.AppPreferencesManager.wakeSensitivity.value
+    )
+    assertEquals(
+      com.example.util.WakeSensitivityLevel.BALANCED,
+      ListeningStateManager.wakePowerPolicy.value.effectiveSensitivity
+    )
+
+    // 2. Simulate device becoming idle (keyguard locked) -> Power Saver dynamically drops to LOW_POWER
+    Shadows.shadowOf(keyguardManager).setKeyguardLocked(true)
+    composeTestRule.runOnUiThread {
+      ListeningStateManager.refreshWakePowerPolicy(app)
+    }
+    composeTestRule.waitForIdle()
+
+    val idlePolicy = ListeningStateManager.wakePowerPolicy.value
+    assertEquals(com.example.util.WakeSensitivityLevel.LOW_POWER, idlePolicy.effectiveSensitivity)
+    assertTrue(idlePolicy.isPowerSaverThrottled)
+    assertFalse(idlePolicy.scanPartialResults)
+    assertFalse(idlePolicy.holdContinuousWakeLock)
+    composeTestRule.onNodeWithTag("settings_list")
+      .performScrollToNode(hasTestTag("wake_power_policy_status"))
+    composeTestRule.onNodeWithTag("wake_power_policy_status")
+      .performScrollTo()
+      .assertTextContains("Strict Saver", substring = true)
+      .assertTextContains("Paused", substring = true)
+
+    // Verify LOW_POWER rejects partial scans & fuzzy utterance while active
+    assertFalse(
+      ListeningStateManager.checkAndHandleWakeUtteranceCandidates(
+        candidates = listOf("hey doubtsense"),
+        context = app,
+        isPartial = true
+      )
+    )
+
+    // 3. Toggle Clarification Mode, Low Power Mode, Explanation Depth, Notify Summaries, and Haptic Vibration
+    composeTestRule.onNodeWithTag("settings_list")
+      .performScrollToNode(hasTestTag("clarification_mode_CONVERSATION"))
+    composeTestRule.onNodeWithTag("clarification_mode_CONVERSATION").performScrollTo().performClick()
+
+    composeTestRule.onNodeWithTag("settings_list")
+      .performScrollToNode(hasTestTag("low_power_mode_switch"))
+    composeTestRule.onNodeWithTag("low_power_mode_switch").performScrollTo().performClick()
+
+    composeTestRule.onNodeWithTag("settings_list")
+      .performScrollToNode(hasTestTag("explanation_depth_In-Depth"))
+    composeTestRule.onNodeWithTag("explanation_depth_In-Depth").performScrollTo().performClick()
+
+    composeTestRule.onNodeWithTag("settings_list")
+      .performScrollToNode(hasTestTag("notify_summaries_switch"))
+    composeTestRule.onNodeWithTag("notify_summaries_switch").performScrollTo().performClick()
+
+    composeTestRule.onNodeWithTag("settings_list")
+      .performScrollToNode(hasTestTag("vibration_feedback_switch"))
+    composeTestRule.onNodeWithTag("vibration_feedback_switch").performScrollTo().performClick()
+    composeTestRule.waitForIdle()
+
+    // Re-initialize from SharedPreferences to verify durable persistence
+    com.example.util.AppPreferencesManager.init(app)
+    ListeningStateManager.initRepository(app)
+
+    assertTrue(com.example.util.AppPreferencesManager.powerSaverMode.value)
+    assertEquals(
+      com.example.util.WakeSensitivityLevel.HIGH,
+      com.example.util.AppPreferencesManager.wakeSensitivity.value
+    )
+    assertEquals("CONVERSATION", ListeningStateManager.clarificationMode.value)
+    assertTrue(ListeningStateManager.lowPowerMode.value)
+    assertEquals("In-Depth", com.example.util.AppPreferencesManager.explanationDepth.value)
+    assertFalse(com.example.util.AppPreferencesManager.notifySummaries.value)
+    assertFalse(com.example.util.AppPreferencesManager.vibrationFeedback.value)
+
+    // Reset clean defaults
+    Shadows.shadowOf(keyguardManager).setKeyguardLocked(false)
+    app.getSharedPreferences("doubtsense_prefs", Context.MODE_PRIVATE).edit().clear().apply()
+    com.example.util.AppPreferencesManager.init(app)
+    ListeningStateManager.setLowPowerMode(false, app)
+    ListeningStateManager.setClarificationMode("PRIVATE", app)
+    ListeningStateManager.refreshWakePowerPolicy(app)
+  }
+
+  @Test
+  @Config(sdk = [34], qualifiers = "w411dp-h915dp")
+  fun `persisted options drive VibrationHelper DoubtCard depth VoiceCommand exportHistory and PowerSaver badges`(): Unit = kotlinx.coroutines.runBlocking {
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    app.getSharedPreferences("doubtsense_prefs", Context.MODE_PRIVATE).edit().clear().apply()
+    com.example.util.AppPreferencesManager.init(app)
+    ListeningStateManager.initRepository(app)
+    com.example.util.VibrationHelper.resetForTesting()
+
+    // 1. VibrationHelper respects AppPreferencesManager.vibrationFeedback
+    com.example.util.AppPreferencesManager.setVibrationFeedback(app, false)
+    assertFalse(com.example.util.VibrationHelper.vibrateDoubtDetected(app))
+    assertEquals(0L, com.example.util.VibrationHelper.lastVibrationTimestamp.value)
+
+    com.example.util.AppPreferencesManager.setVibrationFeedback(app, true)
+    assertTrue(com.example.util.VibrationHelper.vibrateDoubtDetected(app))
+    assertTrue(com.example.util.VibrationHelper.lastVibrationTimestamp.value > 0L)
+
+    // 2. VoiceCommand.EXPORT_HISTORY exports Room session & doubt directly even with empty AnswerEngine screen
+    val repo = ListeningStateManager.getRepository(app)
+    repo.clearAll()
+    repo.saveSession(
+      com.example.data.model.ConversationSession(
+        title = "Thermodynamics Notes",
+        category = "Physics",
+        transcriptPreview = "Why does warm air rise?",
+        transcriptJson = com.example.data.model.ConversationSession.encodeTranscriptTurns(
+          listOf("Student: Why does warm air rise?")
+        )
+      )
+    )
+    repo.saveDoubt(
+      DoubtItem(
+        doubtSnippet = "Why does warm air rise?",
+        subject = "Physics",
+        topic = "Convection",
+        quickAnswer = "Warm air is less dense than cool air.",
+        detailedAnswer = "Thermal expansion decreases gas density, creating upward buoyancy.",
+        notificationSummary = "Warm air is less dense."
+      )
+    )
+
+    val exportsDir = java.io.File(app.cacheDir, "exports")
+    exportsDir.deleteRecursively()
+    Shadows.shadowOf(app).clearNextStartedActivities()
+
+    ListeningStateManager.executeVoiceCommand(com.example.util.VoiceCommand.EXPORT_HISTORY, app)
+    composeTestRule.waitUntil(timeoutMillis = 8_000L) {
+      Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+      Shadows.shadowOf(app).peekNextStartedActivity() != null
+    }
+    assertNotNull(Shadows.shadowOf(app).nextStartedActivity)
+    val exportedFiles = exportsDir.listFiles { _, name -> name.endsWith(".pdf") } ?: emptyArray()
+    assertTrue("Expected PDF export created by voice command", exportedFiles.isNotEmpty())
+
+    // 3. DoubtCard initializes expanded detailed breakdown when explanationDepth == "In-Depth"
+    com.example.util.AppPreferencesManager.setExplanationDepth(app, "In-Depth")
+
+    val sampleDoubt = DoubtItem(
+      id = 701L,
+      doubtSnippet = "Why does warm air rise?",
+      subject = "Physics",
+      topic = "Convection",
+      quickAnswer = "Warm air is less dense.",
+      detailedAnswer = "Detailed buoyancy mechanism with pressure gradients.",
+      notificationSummary = "Convection"
+    )
+    composeTestRule.setContent {
+      MyApplicationTheme {
+        Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+          DoubtCard(doubt = sampleDoubt)
+        }
+      }
+    }
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithText("Detailed buoyancy mechanism with pressure gradients.")
+      .performScrollTo()
+      .assertIsDisplayed()
+
+    // Reset singletons cleanly
+    app.getSharedPreferences("doubtsense_prefs", Context.MODE_PRIVATE).edit().clear().apply()
+    com.example.util.AppPreferencesManager.init(app)
+    com.example.util.VibrationHelper.resetForTesting()
+    ListeningStateManager.refreshWakePowerPolicy(app)
+    Unit
+  }
+
+  @Test
+  @Config(sdk = [34], qualifiers = "w411dp-h915dp")
+  fun `answerEngineScreen displays PowerSaver sensitivity badge when Power Saver mode is active`() {
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    app.getSharedPreferences("doubtsense_prefs", Context.MODE_PRIVATE).edit().clear().apply()
+    com.example.util.AppPreferencesManager.init(app)
+    com.example.util.AppPreferencesManager.setPowerSaverMode(app, true)
+    ListeningStateManager.pendingAnswerQuery.value?.let {
+      ListeningStateManager.consumePendingAnswerQuery(it.id)
+    }
+    ListeningStateManager.setLastSpeechActivityForTesting(System.currentTimeMillis())
+    ListeningStateManager.refreshWakePowerPolicy(app)
+
+    composeTestRule.setContent {
+      MyApplicationTheme {
+        com.example.ui.screens.AnswerEngineScreen()
+      }
+    }
+    composeTestRule.waitForIdle()
+
+    composeTestRule.onNodeWithTag("answer_power_saver_badge").assertIsDisplayed()
+
+    app.getSharedPreferences("doubtsense_prefs", Context.MODE_PRIVATE).edit().clear().apply()
+    com.example.util.AppPreferencesManager.init(app)
+    ListeningStateManager.refreshWakePowerPolicy(app)
+  }
+
+  @Test
+  fun `offlineResponseCache two tier disk persistence retains over 10 items syncs Room doubts and supports metadata and query deletion`() {
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    com.example.data.local.OfflineResponseCache.clearCache(app)
+
+    val now = System.currentTimeMillis()
+    for (i in 1..15) {
+      val id = if (i <= 2) 0L else i.toLong()
+      com.example.data.local.OfflineResponseCache.cacheResult(
+        app,
+        com.example.ai.AnswerEngineResult(
+          doubtId = id,
+          query = if (i == 1) "Explain photosynthesis light reactions" else "Offline question #$i",
+          subject = if (i == 1) "Biology" else "General Science",
+          topic = if (i == 1) "Photosynthesis" else "Topic #$i",
+          quickAnswer = if (i == 1) "Chlorophyll absorbs photons to synthesize ATP and NADPH." else "Cached quick answer #$i",
+          detailedAnswer = "Detailed explanation for item #$i",
+          keyConcepts = listOf("Concept $i"),
+          confidence = 0.91f,
+          groundingLabel = "Gemini + Google",
+          isFactChecked = true,
+          verificationStatus = "Verified",
+          sources = emptyList(),
+          timestamp = now - ((16 - i) * 1000L)
+        )
+      )
+    }
+
+    val quickTier = com.example.data.local.OfflineResponseCache.getCachedResults(app)
+    val fullTier = com.example.data.local.OfflineResponseCache.getAllCachedHistory(app)
+    assertEquals(10, quickTier.size)
+    assertEquals(15, fullTier.size)
+    val diskFile = java.io.File(app.filesDir, "doubtsense_offline_answers.json")
+    assertTrue("Persistent offline cache JSON file should exist on disk", diskFile.exists())
+
+    // Old item #1 evicted from 10-item quick cache is still matched semantically from the 200-item disk cache
+    val semanticFromDisk = com.example.data.local.OfflineResponseCache.findBestCachedMatch(
+      app,
+      "chlorophyll ATP photosynthesis"
+    )
+    assertNotNull(semanticFromDisk)
+    assertEquals("Photosynthesis", semanticFromDisk!!.topic)
+
+    // Unrelated query should not falsely match below threshold
+    val unrelated = com.example.data.local.OfflineResponseCache.findBestCachedMatch(
+      app,
+      "xzqwkj completely unrelated astronomy"
+    )
+    assertEquals(null, unrelated)
+
+    // Hydrate from Room DoubtItem records
+    val roomDoubt = DoubtItem(
+      id = 900L,
+      timestamp = now + 5000L,
+      doubtSnippet = "What is Bernoulli principle?",
+      subject = "Physics",
+      topic = "Fluid Dynamics",
+      quickAnswer = "Higher fluid speed corresponds to lower static pressure.",
+      detailedAnswer = "Derived from conservation of energy along a streamline.",
+      notificationSummary = "Fluid speed vs pressure"
+    )
+    com.example.data.local.OfflineResponseCache.syncFromDoubts(app, listOf(roomDoubt))
+    val afterSync = com.example.data.local.OfflineResponseCache.getAllCachedHistory(app)
+    assertEquals(16, afterSync.size)
+    assertTrue(afterSync.any { it.doubtId == 900L && it.topic == "Fluid Dynamics" })
+
+    // Metadata updates work both by doubtId and by query fallback when doubtId == 0L
+    com.example.data.local.OfflineResponseCache.updateCachedMetadata(
+      context = app,
+      doubtId = 900L,
+      isStarred = true,
+      customTag = "Exam Prep",
+      oneSentenceSummary = "Faster flow lowers pressure."
+    )
+    com.example.data.local.OfflineResponseCache.updateCachedMetadata(
+      context = app,
+      doubtId = 0L,
+      isStarred = true,
+      customTag = "Biology",
+      query = "Explain photosynthesis light reactions"
+    )
+    val updated = com.example.data.local.OfflineResponseCache.getAllCachedHistory(app)
+    val updatedRoom = updated.first { it.doubtId == 900L }
+    assertTrue(updatedRoom.isStarred)
+    assertEquals("Exam Prep", updatedRoom.customTag)
+    assertEquals("Faster flow lowers pressure.", updatedRoom.oneSentenceSummary)
+
+    val updatedZeroId = updated.first { it.query == "Explain photosynthesis light reactions" }
+    assertTrue(updatedZeroId.isStarred)
+    assertEquals("Biology", updatedZeroId.customTag)
+
+    // Deletion works by doubtId and by query fallback
+    com.example.data.local.OfflineResponseCache.removeCachedByDoubtId(app, 900L)
+    com.example.data.local.OfflineResponseCache.removeCachedByDoubtId(app, 0L, query = "Offline question #2")
+    val afterDelete = com.example.data.local.OfflineResponseCache.getAllCachedHistory(app)
+    assertFalse(afterDelete.any { it.doubtId == 900L })
+    assertFalse(afterDelete.any { it.query == "Offline question #2" })
+
+    com.example.data.local.OfflineResponseCache.clearCache(app)
+    assertTrue(com.example.data.local.OfflineResponseCache.getAllCachedHistory(app).isEmpty())
+    assertFalse(diskFile.exists())
+  }
+
+  @Test
+  @Config(sdk = [34], qualifiers = "w411dp-h915dp")
+  fun `historyScreen displays offline banner and cached doubts when Room is empty and offline mode is enabled`() {
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    app.getSharedPreferences("doubtsense_prefs", Context.MODE_PRIVATE).edit().clear().apply()
+    com.example.util.AppPreferencesManager.init(app)
+    com.example.data.local.OfflineResponseCache.clearCache(app)
+
+    val repo = ListeningStateManager.getRepository(app)
+    kotlinx.coroutines.runBlocking { repo.clearAll() }
+
+    val now = System.currentTimeMillis()
+    com.example.data.local.OfflineResponseCache.cacheResult(
+      app,
+      com.example.ai.AnswerEngineResult(
+        doubtId = 0L,
+        query = "Why does ice float on water?",
+        subject = "Chemistry",
+        topic = "Hydrogen Bonding",
+        quickAnswer = "Ice has a less dense hexagonal crystal lattice than liquid water.",
+        detailedAnswer = "Hydrogen bonds hold water molecules farther apart in solid ice.",
+        keyConcepts = listOf("Density", "Hydrogen Bonds"),
+        confidence = 0.94f,
+        groundingLabel = "Gemini + Google",
+        isFactChecked = true,
+        verificationStatus = "Verified",
+        sources = emptyList(),
+        timestamp = now
+      )
+    )
+    com.example.data.local.OfflineResponseCache.cacheResult(
+      app,
+      com.example.ai.AnswerEngineResult(
+        doubtId = 0L,
+        query = "What is Big O notation?",
+        subject = "Computer Science",
+        topic = "Algorithms",
+        quickAnswer = "Describes the upper bound growth rate of time or space complexity.",
+        detailedAnswer = "Focuses on asymptotic behavior as input size grows large.",
+        keyConcepts = listOf("Asymptotic Complexity"),
+        confidence = 0.92f,
+        groundingLabel = "Gemini + Google",
+        isFactChecked = false,
+        verificationStatus = "",
+        sources = emptyList(),
+        timestamp = now
+      )
+    )
+    com.example.util.AppPreferencesManager.setOfflineMode(app, true)
+
+    composeTestRule.setContent {
+      MyApplicationTheme {
+        com.example.ui.screens.HistoryScreen()
+      }
+    }
+    composeTestRule.waitForIdle()
+
+    composeTestRule.onNodeWithTag("history_offline_status_banner").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("history_view_cached_answers_button").assertIsDisplayed().performClick()
+    composeTestRule.waitForIdle()
+
+    composeTestRule.onNodeWithText("What is Big O notation?", substring = true).assertIsDisplayed()
+    composeTestRule.onNodeWithTag("doubts_lazy_column")
+      .performScrollToNode(androidx.compose.ui.test.hasText("Why does ice float on water?", substring = true))
+    composeTestRule.onNodeWithText("Why does ice float on water?", substring = true).assertIsDisplayed()
+
+    // Search filters cached offline doubts properly
+    composeTestRule.onNodeWithTag("history_search_input").performTextReplacement("Big O")
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithText("What is Big O notation?", substring = true).assertIsDisplayed()
+    composeTestRule.onNodeWithText("Why does ice float on water?", substring = true).assertDoesNotExist()
+
+    com.example.data.local.OfflineResponseCache.clearCache(app)
+    app.getSharedPreferences("doubtsense_prefs", Context.MODE_PRIVATE).edit().clear().apply()
+    com.example.util.AppPreferencesManager.init(app)
+  }
+
+  @Test
+  @Config(sdk = [34], qualifiers = "w411dp-h915dp")
+  fun `answerEngineViewModel and Screen serve cached answers offline and expose cached history`() {
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    app.getSharedPreferences("doubtsense_prefs", Context.MODE_PRIVATE).edit().clear().apply()
+    com.example.util.AppPreferencesManager.init(app)
+    com.example.data.local.OfflineResponseCache.clearCache(app)
+    ListeningStateManager.pendingAnswerQuery.value?.let {
+      ListeningStateManager.consumePendingAnswerQuery(it.id)
+    }
+
+    val repo = ListeningStateManager.getRepository(app)
+    kotlinx.coroutines.runBlocking { repo.clearAll() }
+
+    com.example.data.local.OfflineResponseCache.cacheResult(
+      app,
+      com.example.ai.AnswerEngineResult(
+        doubtId = 404L,
+        query = "Explain quantum tunneling barrier",
+        subject = "Physics",
+        topic = "Quantum Mechanics",
+        quickAnswer = "Particles pass through potential barriers via wavefunction penetration.",
+        detailedAnswer = "Exponential decay inside the barrier leaves non-zero transmission amplitude.",
+        keyConcepts = listOf("Wavefunction", "Barrier Penetration"),
+        confidence = 0.95f,
+        groundingLabel = "Verified Cache",
+        isFactChecked = true,
+        verificationStatus = "Verified",
+        sources = emptyList()
+      )
+    )
+    com.example.util.AppPreferencesManager.setOfflineMode(app, true)
+
+    val viewModel = com.example.ui.viewmodel.AnswerEngineViewModel(app)
+    viewModel.submitQueryToAnswerEngine("Explain quantum tunneling barrier", capturedViaVoice = false)
+
+    composeTestRule.waitUntil(timeoutMillis = 6_000L) {
+      Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+      viewModel.uiState.value is com.example.ui.viewmodel.AnswerEngineUiState.Success
+    }
+    val successState = viewModel.uiState.value as com.example.ui.viewmodel.AnswerEngineUiState.Success
+    assertEquals("Quantum Mechanics", successState.result.topic)
+    assertTrue(successState.result.groundingLabel.contains("Offline Cache"))
+    // Serving a strong cache hit should not create duplicate Room rows
+    kotlinx.coroutines.runBlocking {
+      assertTrue(repo.getAllDoubtsOnce().isEmpty())
+    }
+
+    composeTestRule.setContent {
+      MyApplicationTheme {
+        com.example.ui.screens.AnswerEngineScreen(viewModel = viewModel)
+      }
+    }
+    composeTestRule.waitForIdle()
+
+    composeTestRule.onNodeWithTag("offline_mode_badge")
+      .assertIsDisplayed()
+      .assertTextContains("1 cached", substring = true)
+
+    com.example.data.local.OfflineResponseCache.clearCache(app)
+    app.getSharedPreferences("doubtsense_prefs", Context.MODE_PRIVATE).edit().clear().apply()
+    com.example.util.AppPreferencesManager.init(app)
+  }
+
+  @Test
+  @Config(sdk = [34], qualifiers = "w411dp-h915dp")
+  fun `saving nickname in Settings activates wake standby when permission granted and stopListening preserves it`() {
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    app.getSharedPreferences("doubtsense_prefs", Context.MODE_PRIVATE).edit().clear().apply()
+    com.example.util.AppPreferencesManager.init(app)
+    ListeningStateManager.stopWakeWordStandby(app, playStopCue = false)
+    com.example.util.AppPreferencesManager.setWakeWordEnabled(app, false)
+    Shadows.shadowOf(app).grantPermissions(android.Manifest.permission.RECORD_AUDIO)
+
+    composeTestRule.setContent {
+      MyApplicationTheme {
+        SettingsScreen()
+      }
+    }
+    composeTestRule.onNodeWithTag("settings_list")
+      .performScrollToNode(hasTestTag("wake_nickname_input"))
+    composeTestRule.onNodeWithTag("wake_nickname_input").performTextReplacement("Mentor")
+    composeTestRule.onNodeWithTag("save_wake_nickname_button").performClick()
+    composeTestRule.waitForIdle()
+
+    assertEquals("Mentor", com.example.util.AppPreferencesManager.wakeNickname.value)
+    assertTrue(
+      "Saving nickname with mic permission must enable wake word",
+      com.example.util.AppPreferencesManager.wakeWordEnabled.value
+    )
+    assertTrue(
+      "Saving nickname must start wake standby automatically",
+      ListeningStateManager.wakeStandbyActive.value
+    )
+
+    // Starting full live listening and then stopping it must return to wake standby (not kill wake standby)
+    ListeningStateManager.updateListeningState(com.example.service.ListeningState.LISTENING)
+    ListeningStateManager.stopListening(app)
+    assertEquals(com.example.service.ListeningState.IDLE, ListeningStateManager.listeningState.value)
+    assertTrue(
+      "stopListening must preserve enabled wake standby",
+      ListeningStateManager.wakeStandbyActive.value
+    )
+
+    ListeningStateManager.stopWakeWordStandby(app, playStopCue = false)
+    app.getSharedPreferences("doubtsense_prefs", Context.MODE_PRIVATE).edit().clear().apply()
+    com.example.util.AppPreferencesManager.init(app)
+  }
+
+  @Test
+  @Config(sdk = [34])
+  fun geminiDoubtDetectionRepository_streamsJsonAndHandlesFailoverCorrectly(): Unit = kotlinx.coroutines.runBlocking {
+    val validJson = """
+      {
+        "isDoubt": true,
+        "subject": "Physics",
+        "topic": "Convection",
+        "intent": "Understand why warm air rises",
+        "importantConcepts": ["Density", "Buoyancy"],
+        "doubtType": "Working principle",
+        "doubtSnippet": "Why does warm air rise?",
+        "quickAnswer": "Warm air expands, becomes less dense than surrounding cool air, and rises via buoyancy.",
+        "detailedAnswer": "Heating air increases kinetic energy and spacing between molecules.",
+        "notificationSummary": "Warm air rises because heating lowers its density.",
+        "isAmbiguous": false,
+        "confidence": 0.94,
+        "clarificationQuestions": ["How does pressure change?", "What about convection cells?", "Why cools aloft?"]
+      }
+    """.trimIndent()
+
+    // 1. Primary succeeds on first call without touching fallback
+    var fallbackCalls = 0
+    val happyClient = object : com.example.data.repository.GeminiDoubtModelClient {
+      override suspend fun streamStructuredJson(prompt: String) =
+        com.example.data.repository.GeminiStreamOutput(validJson)
+
+      override suspend fun streamStructuredFallbackJson(prompt: String): com.example.data.repository.GeminiStreamOutput {
+        fallbackCalls++
+        return com.example.data.repository.GeminiStreamOutput(validJson)
+      }
+
+      override suspend fun streamGrounded(prompt: String) =
+        com.example.data.repository.GeminiStreamOutput(validJson)
+
+      override suspend fun streamLiteFreeform(prompt: String): com.example.data.repository.GeminiStreamOutput {
+        fallbackCalls++
+        return com.example.data.repository.GeminiStreamOutput(validJson)
+      }
+    }
+    val happyRepo = com.example.data.repository.GeminiDoubtDetectionRepository(
+      modelClient = happyClient,
+      primaryTimeoutMs = 2_000L,
+      fallbackTimeoutMs = 2_000L
+    )
+    val happyResult = happyRepo.detectDoubtFromCloud(
+      transcriptSegment = "Why does warm air rise?",
+      isExplicitDoubtQuery = true
+    )
+    assertTrue(happyResult.isDoubt)
+    assertEquals("Physics", happyResult.subject)
+    assertEquals("Convection", happyResult.topic)
+    assertEquals(0, fallbackCalls)
+
+    // 2. Transient timeout triggers failover to lite model
+    var liteUsed = false
+    val timeoutFailoverClient = object : com.example.data.repository.GeminiDoubtModelClient {
+      override suspend fun streamStructuredJson(prompt: String): com.example.data.repository.GeminiStreamOutput {
+        kotlinx.coroutines.delay(500L)
+        return com.example.data.repository.GeminiStreamOutput(validJson)
+      }
+
+      override suspend fun streamStructuredFallbackJson(prompt: String): com.example.data.repository.GeminiStreamOutput {
+        liteUsed = true
+        return com.example.data.repository.GeminiStreamOutput(validJson)
+      }
+
+      override suspend fun streamGrounded(prompt: String): com.example.data.repository.GeminiStreamOutput {
+        kotlinx.coroutines.delay(500L)
+        return com.example.data.repository.GeminiStreamOutput(validJson)
+      }
+
+      override suspend fun streamLiteFreeform(prompt: String): com.example.data.repository.GeminiStreamOutput {
+        liteUsed = true
+        return com.example.data.repository.GeminiStreamOutput(validJson)
+      }
+    }
+    val timeoutRepo = com.example.data.repository.GeminiDoubtDetectionRepository(
+      modelClient = timeoutFailoverClient,
+      primaryTimeoutMs = 40L,
+      fallbackTimeoutMs = 1_000L
+    )
+    val recovered = timeoutRepo.detectDoubtFromCloud(
+      transcriptSegment = "Why does warm air rise?",
+      isExplicitDoubtQuery = true
+    )
+    assertTrue(liteUsed)
+    assertTrue(recovered.isDoubt)
+
+    // 3. Non-transient failure (HTTP 403 / App Check) must NOT fall back and must throw
+    var nonTransientFallbackCalled = false
+    val authErrorClient = object : com.example.data.repository.GeminiDoubtModelClient {
+      override suspend fun streamStructuredJson(prompt: String): com.example.data.repository.GeminiStreamOutput {
+        throw SecurityException("HTTP 403 App Check token invalid")
+      }
+
+      override suspend fun streamStructuredFallbackJson(prompt: String): com.example.data.repository.GeminiStreamOutput {
+        nonTransientFallbackCalled = true
+        return com.example.data.repository.GeminiStreamOutput(validJson)
+      }
+
+      override suspend fun streamGrounded(prompt: String): com.example.data.repository.GeminiStreamOutput {
+        throw SecurityException("HTTP 403 App Check token invalid")
+      }
+
+      override suspend fun streamLiteFreeform(prompt: String): com.example.data.repository.GeminiStreamOutput {
+        nonTransientFallbackCalled = true
+        return com.example.data.repository.GeminiStreamOutput(validJson)
+      }
+    }
+    val authRepo = com.example.data.repository.GeminiDoubtDetectionRepository(
+      modelClient = authErrorClient,
+      primaryTimeoutMs = 1_000L,
+      fallbackTimeoutMs = 1_000L
+    )
+    var caughtAuthError: Throwable? = null
+    try {
+      authRepo.detectDoubtFromCloud(
+        transcriptSegment = "Why does warm air rise?",
+        isExplicitDoubtQuery = true
+      )
+    } catch (t: Throwable) {
+      caughtAuthError = t
+    }
+    assertNotNull(caughtAuthError)
+    assertFalse("Non-transient error must not fail over to lite model", nonTransientFallbackCalled)
+    assertFalse(com.example.data.repository.GeminiDoubtDetectionRepository.isTransientAiFailure(caughtAuthError!!))
+
+    // 4. CancellationException must propagate untouched
+    val cancelledClient = object : com.example.data.repository.GeminiDoubtModelClient {
+      override suspend fun streamStructuredJson(prompt: String): com.example.data.repository.GeminiStreamOutput {
+        throw kotlinx.coroutines.CancellationException("Caller job cancelled")
+      }
+
+      override suspend fun streamStructuredFallbackJson(prompt: String) =
+        com.example.data.repository.GeminiStreamOutput(validJson)
+
+      override suspend fun streamGrounded(prompt: String): com.example.data.repository.GeminiStreamOutput {
+        throw kotlinx.coroutines.CancellationException("Caller job cancelled")
+      }
+
+      override suspend fun streamLiteFreeform(prompt: String) =
+        com.example.data.repository.GeminiStreamOutput(validJson)
+    }
+    val cancelRepo = com.example.data.repository.GeminiDoubtDetectionRepository(modelClient = cancelledClient)
+    var caughtCancel: Throwable? = null
+    try {
+      cancelRepo.detectDoubtFromCloud("Why does warm air rise?", isExplicitDoubtQuery = true)
+    } catch (ce: kotlinx.coroutines.CancellationException) {
+      caughtCancel = ce
+    }
+    assertNotNull("CancellationException must propagate", caughtCancel)
+  }
+
+  @Test
+  @Config(sdk = [34], qualifiers = "w411dp-h915dp")
+  fun `settingsScreen displays user profile card validates short nickname and updates profile nickname badge`() {
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    app.getSharedPreferences("doubtsense_prefs", Context.MODE_PRIVATE).edit().clear().apply()
+    com.example.util.AppPreferencesManager.init(app)
+    ListeningStateManager.stopWakeWordStandby(app, playStopCue = false)
+    com.example.util.AppPreferencesManager.setWakeWordEnabled(app, false)
+    Shadows.shadowOf(app).grantPermissions(android.Manifest.permission.RECORD_AUDIO)
+
+    composeTestRule.setContent {
+      MyApplicationTheme {
+        SettingsScreen()
+      }
+    }
+    composeTestRule.waitForIdle()
+
+    // 1. User Profile Card renders Guest info, active nickname badge, and sign-in button
+    composeTestRule.onNodeWithTag("settings_list")
+      .performScrollToNode(hasTestTag("user_profile_card"))
+    composeTestRule.onNodeWithTag("user_profile_card").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("profile_nickname_badge")
+      .assertTextContains("Hey DoubtSense", substring = true)
+    composeTestRule.onNodeWithTag("profile_google_signin_button").assertIsDisplayed()
+
+    // 2. Short invalid nickname ("X") triggers inline validation error without overwriting existing nickname
+    composeTestRule.onNodeWithTag("settings_list")
+      .performScrollToNode(hasTestTag("wake_nickname_input"))
+    composeTestRule.onNodeWithTag("wake_nickname_input").performTextReplacement("X")
+    composeTestRule.onNodeWithTag("save_wake_nickname_button").performClick()
+    composeTestRule.waitForIdle()
+
+    composeTestRule.onNodeWithTag("settings_list")
+      .performScrollToNode(hasTestTag("wake_nickname_error"))
+    composeTestRule.onNodeWithTag("wake_nickname_error").assertIsDisplayed()
+    assertEquals("Hey DoubtSense", com.example.util.AppPreferencesManager.wakeNickname.value)
+
+    // 3. Valid nickname clears error, persists timestamped preference, updates badge, and reports Firebase sign-in hint
+    composeTestRule.onNodeWithTag("wake_nickname_input").performTextReplacement("Orion")
+    composeTestRule.onNodeWithTag("save_wake_nickname_button").performClick()
+    composeTestRule.waitForIdle()
+
+    composeTestRule.onNodeWithTag("wake_nickname_error").assertDoesNotExist()
+    assertEquals("Orion", com.example.util.AppPreferencesManager.wakeNickname.value)
+    assertTrue(com.example.util.AppPreferencesManager.wakeNicknameUpdatedAtMillis.value > 0L)
+
+    composeTestRule.onNodeWithTag("settings_list")
+      .performScrollToNode(hasTestTag("user_profile_card"))
+    composeTestRule.onNodeWithTag("profile_nickname_badge")
+      .assertTextContains("Orion", substring = true)
+
+    ListeningStateManager.stopWakeWordStandby(app, playStopCue = false)
+    app.getSharedPreferences("doubtsense_prefs", Context.MODE_PRIVATE).edit().clear().apply()
+    com.example.util.AppPreferencesManager.init(app)
+  }
+
+  @Test
+  @Config(sdk = [34], qualifiers = "w411dp-h915dp")
+  fun `realtimeDoubtHighlightScreen highlights live markers filters turns and navigates from DashboardScreen`() {
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    app.getSharedPreferences("doubtsense_prefs", Context.MODE_PRIVATE).edit().clear().apply()
+    com.example.util.AppPreferencesManager.init(app)
+    ListeningStateManager.clearTranscript()
+    ListeningStateManager.stopWakeWordStandby(app, playStopCue = false)
+    com.example.util.AppPreferencesManager.setWakeWordEnabled(app, false)
+
+    // 1. Navigate from DoubtSenseApp -> DashboardScreen -> RealtimeDoubtHighlightScreen -> Back
+    composeTestRule.setContent {
+      MyApplicationTheme {
+        com.example.ui.DoubtSenseApp(initialDestination = com.example.ui.AppDestination.CONVERSATION)
+      }
+    }
+    composeTestRule.waitForIdle()
+
+    composeTestRule.onNodeWithTag("dashboard_lazy_column")
+      .performScrollToNode(hasTestTag("open_realtime_highlighter_button"))
+    composeTestRule.onNodeWithTag("open_realtime_highlighter_button").assertIsDisplayed().performClick()
+    composeTestRule.waitForIdle()
+
+    composeTestRule.onNodeWithTag("realtime_highlight_screen").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("export_session_fab").assertDoesNotExist()
+    composeTestRule.onNodeWithTag("highlight_empty_state").assertIsDisplayed()
+
+    // Tap preview sample chip to trigger live streaming marker highlighting immediately
+    composeTestRule.onNodeWithTag("highlight_sample_chip_0").assertIsDisplayed().performClick()
+    composeTestRule.waitForIdle()
+
+    composeTestRule.onNodeWithTag("highlight_live_partial_card").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("highlight_live_partial_text")
+      .assertTextContains("not sure", substring = true, ignoreCase = true)
+    composeTestRule.onNodeWithTag("highlight_live_marker_chip_0").assertIsDisplayed()
+    assertTrue(ListeningStateManager.uncertaintyIntensity.value >= 0.50f)
+    composeTestRule.onNodeWithTag("highlight_uncertainty_label").assertIsDisplayed()
+    val uncertaintyText = ListeningStateManager.uncertaintyLabel.value
+    assertTrue(
+      "Expected Uncertainty or Doubt label, got $uncertaintyText",
+      uncertaintyText.contains("Uncertainty", ignoreCase = true) ||
+        uncertaintyText.contains("Doubt", ignoreCase = true)
+    )
+
+    // Return back to DashboardScreen
+    composeTestRule.onNodeWithTag("highlight_back_button").assertIsDisplayed().performClick()
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithTag("realtime_highlight_screen").assertDoesNotExist()
+    composeTestRule.onNodeWithTag("export_session_fab").assertIsDisplayed()
+
+    ListeningStateManager.clearTranscript()
+  }
+
+  @Test
+  @Config(sdk = [34], qualifiers = "w411dp-h915dp")
+  fun `realtimeDoubtHighlightContent filters turns by doubt markers and clear speech`() {
+    val neutralTurn = com.example.service.LiveChatTurn(
+      id = 101L,
+      text = "Speaker: Random Forest builds multiple independent decision trees.",
+      uncertaintyScore = 0.08f,
+      highlightState = com.example.service.ChatTurnHighlightState.NEUTRAL
+    )
+    val doubtTurn = com.example.service.LiveChatTurn(
+      id = 102L,
+      text = "Student: I'm confused why bootstrapping leaves out one third of samples?",
+      uncertaintyScore = 0.86f,
+      highlightState = com.example.service.ChatTurnHighlightState.DOUBT_CONFIRMED,
+      doubtId = 55L,
+      doubtTopic = "Out-of-Bag Sampling",
+      subject = "Machine Learning",
+      flaggedSegments = listOf("why bootstrapping leaves out one third of samples?")
+    )
+
+    val uiState = com.example.ui.screens.RealtimeHighlightUiState(
+      livePartialText = "I am not sure how votes combine",
+      livePartialHighlight = com.example.service.ChatTurnHighlightState.UNCERTAIN_LIVE,
+      uncertaintyIntensity = 0.68f,
+      uncertaintyLabel = "Moderate Doubt",
+      turns = listOf(neutralTurn, doubtTurn)
+    )
+
+    var inspectedDoubtId: Long? = null
+    composeTestRule.setContent {
+      MyApplicationTheme {
+        com.example.ui.screens.RealtimeDoubtHighlightContent(
+          uiState = uiState,
+          draftInput = uiState.livePartialText,
+          onDraftChange = {},
+          onSubmitDraft = {},
+          onInspectDoubt = { inspectedDoubtId = it }
+        )
+      }
+    }
+    composeTestRule.waitForIdle()
+
+    // Both turns and live partial card are visible initially under All filter
+    composeTestRule.onNodeWithTag("highlight_live_partial_card").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("highlight_turn_card_101").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("highlight_turn_card_102").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("highlight_turn_marker_102_0").assertIsDisplayed()
+
+    // Filter to Doubts -> neutral turn 101 disappears, doubt turn 102 remains
+    composeTestRule.onNodeWithTag("highlight_filter_doubts").performClick()
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithTag("highlight_turn_card_101").assertDoesNotExist()
+    composeTestRule.onNodeWithTag("highlight_turn_card_102").assertIsDisplayed()
+
+    // Inspect Doubt action invokes callback with turn's doubtId
+    composeTestRule.onNodeWithTag("highlight_inspect_doubt_55").performScrollTo().performClick()
+    assertEquals(55L, inspectedDoubtId)
+
+    // Filter to Clear -> only neutral turn 101 remains
+    composeTestRule.onNodeWithTag("highlight_filter_neutral").performClick()
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithTag("highlight_turn_card_101").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("highlight_turn_card_102").assertDoesNotExist()
+  }
 }
+
 
 

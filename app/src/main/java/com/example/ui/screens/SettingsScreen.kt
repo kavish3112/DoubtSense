@@ -25,7 +25,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoDelete
 import androidx.compose.material.icons.filled.BatteryChargingFull
@@ -53,6 +56,7 @@ import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Power
 import androidx.compose.material.icons.filled.Print
 import androidx.compose.material.icons.filled.Psychology
+import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Speed
@@ -74,6 +78,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
@@ -82,6 +88,7 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -94,11 +101,23 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.R
+import com.example.audio.WakeSoundCue
+import com.example.audio.WakeSoundEffectPlayer
 import com.example.data.local.OfflineResponseCache
 import com.example.data.remote.CloudSyncManager
 import com.example.data.remote.CloudSyncRepository
@@ -119,10 +138,14 @@ import com.example.util.ExportDocumentFormat
 import com.example.util.ExportReminderManager
 import com.example.util.ListeningCaptureMode
 import com.example.util.ThemeMode
+import com.example.util.VoiceTargetSection
+import com.example.util.WakeSensitivityLevel
+import com.example.util.WakeWordDetector
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.FirebaseUser
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
@@ -135,14 +158,15 @@ fun SettingsScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    var explanationDepth by remember { mutableStateOf("Balanced") }
-    var notifySummaries by remember { mutableStateOf(true) }
-    var vibrationFeedback by remember { mutableStateOf(true) }
+    val explanationDepth by AppPreferencesManager.explanationDepth.collectAsState()
+    val notifySummaries by AppPreferencesManager.notifySummaries.collectAsState()
+    val vibrationFeedback by AppPreferencesManager.vibrationFeedback.collectAsState()
 
     val lowPowerMode by ListeningStateManager.lowPowerMode.collectAsState()
     val clarificationMode by ListeningStateManager.clarificationMode.collectAsState()
     val autoReadAloud by ListeningStateManager.autoReadAloud.collectAsState()
     val factCheckingMode by ListeningStateManager.factCheckingMode.collectAsState()
+    val wakePowerPolicy by ListeningStateManager.wakePowerPolicy.collectAsState()
 
     val themeMode by AppPreferencesManager.themeMode.collectAsState()
     val listeningCaptureMode by AppPreferencesManager.listeningCaptureMode.collectAsState()
@@ -150,11 +174,35 @@ fun SettingsScreen(
     val ttsSpeechRate by AppPreferencesManager.ttsSpeechRate.collectAsState()
     val ttsSpeechPitch by AppPreferencesManager.ttsSpeechPitch.collectAsState()
     val batterySaverMode by AppPreferencesManager.batterySaverMode.collectAsState()
+    val powerSaverMode by AppPreferencesManager.powerSaverMode.collectAsState()
+    val wakeSensitivity by AppPreferencesManager.wakeSensitivity.collectAsState()
     val offlineMode by AppPreferencesManager.offlineMode.collectAsState()
     val autoCleanup30Days by AppPreferencesManager.autoCleanup30Days.collectAsState()
     val lastCloudSyncTimestamp by AppPreferencesManager.lastCloudSyncTimestamp.collectAsState()
     val autoCloudSyncEnabled by AppPreferencesManager.autoCloudSyncEnabled.collectAsState()
+    val wakeNickname by AppPreferencesManager.wakeNickname.collectAsState()
+    val wakeWordEnabled by AppPreferencesManager.wakeWordEnabled.collectAsState()
+    val wakeAutoLaunchVoice by AppPreferencesManager.wakeWordAutoLaunchVoice.collectAsState()
+    val wakeSoundEnabled by AppPreferencesManager.wakeSoundFeedbackEnabled.collectAsState()
+    val preferredVoiceSection by AppPreferencesManager.preferredVoiceSection.collectAsState()
+    val lockScreenAccessEnabled by AppPreferencesManager.lockScreenAccessEnabled.collectAsState()
+    val lastWakeSoundEvent by WakeSoundEffectPlayer.lastSoundEvent.collectAsState()
+    val wakeStandbyActive by ListeningStateManager.wakeStandbyActive.collectAsState()
     val cloudSyncManagerState by CloudSyncManager.syncState.collectAsState()
+    val userProfile by CloudSyncManager.userProfile.collectAsStateWithLifecycle()
+    val profileSyncStatus by CloudSyncManager.profileSyncStatus.collectAsStateWithLifecycle()
+
+    var nicknameDraft by remember { mutableStateOf(wakeNickname) }
+    var lastObservedWakeNickname by remember { mutableStateOf(wakeNickname) }
+    LaunchedEffect(wakeNickname) {
+        if (wakeNickname != lastObservedWakeNickname) {
+            lastObservedWakeNickname = wakeNickname
+            nicknameDraft = wakeNickname
+        }
+    }
+    var wakeFeedbackMessage by remember { mutableStateOf<String?>(null) }
+    var nicknameErrorMessage by remember { mutableStateOf<String?>(null) }
+    var isSavingNickname by remember { mutableStateOf(false) }
 
     val exportRemindersEnabled by ExportReminderManager.remindersEnabled.collectAsState()
     val exportIntervalDays by ExportReminderManager.intervalDays.collectAsState()
@@ -167,21 +215,69 @@ fun SettingsScreen(
 
     var showSttLanguageMenu by remember { mutableStateOf(false) }
     var cachedOfflineCount by remember { mutableIntStateOf(0) }
-    val batteryStatus = remember { BatteryMonitor.getBatteryStatus(context) }
+    var fullCachedCount by remember { mutableIntStateOf(0) }
+    var batteryStatus by remember {
+        mutableStateOf(
+            com.example.util.DeviceBatteryStatus(
+                levelPercent = 100,
+                isPowerSaveMode = false,
+                isLowBattery = false
+            )
+        )
+    }
+    var isBatteryExempt by remember { mutableStateOf(false) }
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
 
     val firebaseAuth = remember { CloudSyncManager.resolveFirebaseAuthOrNull() }
-    var currentUser by remember(firebaseAuth) { mutableStateOf<FirebaseUser?>(firebaseAuth?.currentUser) }
-    if (firebaseAuth != null) {
-        val observedUser by GoogleAuthHelper.authStateFlow(firebaseAuth).collectAsState(initial = firebaseAuth.currentUser)
-        currentUser = observedUser
+    val authStateFlow = remember(firebaseAuth) {
+        firebaseAuth?.let { GoogleAuthHelper.authStateFlow(it) } ?: flowOf(null)
     }
+    val currentUser by authStateFlow.collectAsStateWithLifecycle(initialValue = firebaseAuth?.currentUser)
     var isSyncBusy by remember { mutableStateOf(false) }
     var cloudSyncStatus by remember { mutableStateOf<String?>(null) }
 
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                coroutineScope.launch {
+                    val (quickCount, fullCount, bStatus, exempt) = withContext(Dispatchers.IO) {
+                        listOf(
+                            OfflineResponseCache.getCachedResults(context).size,
+                            OfflineResponseCache.getAllCachedHistory(context).size,
+                            BatteryMonitor.getBatteryStatus(context),
+                            ListeningStateManager.isIgnoringBatteryOptimizations(context)
+                        )
+                    }
+                    cachedOfflineCount = quickCount as Int
+                    fullCachedCount = fullCount as Int
+                    batteryStatus = bStatus as com.example.util.DeviceBatteryStatus
+                    isBatteryExempt = exempt as Boolean
+                    ListeningStateManager.refreshWakePowerPolicy(context)
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     LaunchedEffect(Unit) {
-        AppPreferencesManager.init(context)
-        ExportReminderManager.init(context)
-        cachedOfflineCount = OfflineResponseCache.getCachedResults(context).size
+        withContext(Dispatchers.IO) {
+            AppPreferencesManager.ensureInitialized(context)
+            ExportReminderManager.init(context)
+            val quick = OfflineResponseCache.getCachedResults(context).size
+            val full = OfflineResponseCache.getAllCachedHistory(context).size
+            val bStatus = BatteryMonitor.getBatteryStatus(context)
+            val exempt = ListeningStateManager.isIgnoringBatteryOptimizations(context)
+            withContext(Dispatchers.Main) {
+                cachedOfflineCount = quick
+                fullCachedCount = full
+                batteryStatus = bStatus
+                isBatteryExempt = exempt
+            }
+        }
+        ListeningStateManager.refreshWakePowerPolicy(context)
     }
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
@@ -192,6 +288,103 @@ fun SettingsScreen(
             Toast.makeText(context, "Export reminder notifications enabled", Toast.LENGTH_SHORT).show()
         } else {
             Toast.makeText(context, "Notification permission denied. Reminders won't appear in status bar.", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    val wakePermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { permissions ->
+        val micGranted = permissions[Manifest.permission.RECORD_AUDIO] == true
+        if (micGranted) {
+            AppPreferencesManager.setWakeWordEnabled(context, true)
+            ListeningStateManager.startWakeWordStandby(context)
+            wakeFeedbackMessage = "Wake standby active — say \"${AppPreferencesManager.wakeNickname.value}\" anytime!"
+        } else {
+            AppPreferencesManager.setWakeWordEnabled(context, false)
+            wakeFeedbackMessage = "Microphone permission is required to listen for your nickname."
+        }
+    }
+
+    fun syncProfilePreferencesToCloud(nickname: String = AppPreferencesManager.wakeNickname.value) {
+        if (currentUser == null) return
+        coroutineScope.launch {
+            CloudSyncManager.saveUserProfileNickname(
+                context = context,
+                rawNickname = nickname,
+                preferredSection = AppPreferencesManager.preferredVoiceSection.value,
+                wakeWordEnabled = AppPreferencesManager.wakeWordEnabled.value,
+                lockScreenAccessEnabled = AppPreferencesManager.lockScreenAccessEnabled.value
+            )
+        }
+    }
+
+    fun triggerGoogleSignIn() {
+        val auth = firebaseAuth
+        if (auth == null) {
+            cloudSyncStatus = "Google Sign-In unavailable in this environment."
+            return
+        }
+        coroutineScope.launch {
+            isSyncBusy = true
+            cloudSyncStatus = "Signing in with Google..."
+            when (val outcome = GoogleAuthHelper.signInInteractive(context, auth)) {
+                is GoogleSignInOutcome.Success -> {
+                    val repo = ListeningStateManager.getRepository(context)
+                    CloudSyncManager.bindAuthenticatedSession(context, repo, outcome.user)
+                    cloudSyncStatus = "Signed in as ${outcome.user.email ?: outcome.user.displayName ?: "Google User"}"
+                }
+                is GoogleSignInOutcome.Cancelled -> {
+                    cloudSyncStatus = "Sign-in cancelled"
+                }
+                is GoogleSignInOutcome.Error -> {
+                    cloudSyncStatus = outcome.message
+                }
+            }
+            isSyncBusy = false
+        }
+    }
+
+    fun saveAndActivateNickname(rawNickname: String) {
+        if (!AppPreferencesManager.isValidWakeNicknameInput(rawNickname)) {
+            nicknameErrorMessage = context.getString(R.string.wake_nickname_validation_error)
+            wakeFeedbackMessage = null
+            return
+        }
+        nicknameErrorMessage = null
+        val sanitized = WakeWordDetector.sanitizeNickname(rawNickname)
+        val saved = AppPreferencesManager.setWakeNickname(context, sanitized)
+        lastObservedWakeNickname = saved
+        nicknameDraft = saved
+        focusManager.clearFocus(force = true)
+        keyboardController?.hide()
+        if (ListeningStateManager.hasRecordAudioPermission(context)) {
+            AppPreferencesManager.setWakeWordEnabled(context, true)
+            ListeningStateManager.startWakeWordStandby(context)
+            wakeFeedbackMessage = "Saved & listening for \"$saved\" — call \"$saved\" anytime!"
+        } else {
+            wakeFeedbackMessage = "Saved \"$saved\" — grant microphone permission to enable hands-free listening."
+            val perms = mutableListOf(Manifest.permission.RECORD_AUDIO)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                perms.add(Manifest.permission.POST_NOTIFICATIONS)
+            }
+            wakePermissionLauncher.launch(perms.toTypedArray())
+        }
+        coroutineScope.launch {
+            isSavingNickname = true
+            val result = CloudSyncManager.saveUserProfileNickname(
+                context = context,
+                rawNickname = saved,
+                preferredSection = AppPreferencesManager.preferredVoiceSection.value,
+                wakeWordEnabled = AppPreferencesManager.wakeWordEnabled.value,
+                lockScreenAccessEnabled = AppPreferencesManager.lockScreenAccessEnabled.value
+            )
+            result.onSuccess { outcome ->
+                wakeFeedbackMessage = outcome.statusMessage
+            }.onFailure { err ->
+                nicknameErrorMessage = err.localizedMessage
+                    ?: "Saved locally, but Firebase profile sync failed."
+            }
+            isSavingNickname = false
         }
     }
 
@@ -226,9 +419,7 @@ fun SettingsScreen(
         }
     }
 
-    val isBatteryExempt by remember {
-        mutableStateOf(ListeningStateManager.isIgnoringBatteryOptimizations(context))
-    }
+    // Battery exemption state refreshed via lifecycle observer on ON_RESUME
 
     fun triggerHistoryExport(format: ExportDocumentFormat, printMode: Boolean = false) {
         coroutineScope.launch {
@@ -297,6 +488,211 @@ fun SettingsScreen(
             )
         }
 
+        // User Profile & Account Card (Nickname + Firebase persistence status)
+        item {
+            val signedIn = currentUser != null
+            val profileName = userProfile?.displayName?.ifBlank { null }
+                ?: currentUser?.displayName?.ifBlank { null }
+                ?: currentUser?.email
+                ?: stringResource(R.string.user_profile_guest_title)
+            val profileSubtitle = currentUser?.email ?: stringResource(R.string.user_profile_guest_subtitle)
+            val avatarInitial = profileName.firstOrNull { it.isLetterOrDigit() }?.uppercaseChar()?.toString() ?: "D"
+            val isNicknameSynced = signedIn && userProfile?.wakeNickname?.equals(wakeNickname, ignoreCase = true) == true
+
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("user_profile_card"),
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                border = BorderStroke(
+                    1.dp,
+                    if (signedIn) EmeraldSuccess.copy(alpha = 0.55f) else ElectricCyan.copy(alpha = 0.45f)
+                )
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Default.Person,
+                                contentDescription = stringResource(R.string.user_profile_title),
+                                tint = if (signedIn) EmeraldSuccess else ElectricCyan,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = stringResource(R.string.user_profile_title),
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold)
+                            )
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (isNicknameSynced) EmeraldSuccess.copy(alpha = 0.16f) else MaterialTheme.colorScheme.surface,
+                            border = BorderStroke(
+                                0.75.dp,
+                                if (isNicknameSynced) EmeraldSuccess.copy(alpha = 0.5f) else MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)
+                            )
+                        ) {
+                            Text(
+                                text = when {
+                                    isNicknameSynced -> "Synced"
+                                    signedIn -> "Connected"
+                                    else -> "Local Only"
+                                },
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    color = if (isNicknameSynced) EmeraldSuccess else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    fontWeight = FontWeight.Bold
+                                ),
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Surface(
+                            shape = CircleShape,
+                            color = if (signedIn) EmeraldSuccess.copy(alpha = 0.22f) else ElectricCyan.copy(alpha = 0.2f),
+                            border = BorderStroke(
+                                1.dp,
+                                if (signedIn) EmeraldSuccess.copy(alpha = 0.55f) else ElectricCyan.copy(alpha = 0.5f)
+                            ),
+                            modifier = Modifier.size(44.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text(
+                                    text = avatarInitial,
+                                    style = MaterialTheme.typography.titleMedium.copy(
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (signedIn) EmeraldSuccess else ElectricCyan
+                                    )
+                                )
+                            }
+                        }
+
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = profileName,
+                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold)
+                            )
+                            Text(
+                                text = profileSubtitle,
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    fontSize = 11.5.sp
+                                )
+                            )
+                        }
+                    }
+
+                    Surface(
+                        color = MaterialTheme.colorScheme.surface,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .semantics(mergeDescendants = true) {}
+                            .testTag("profile_nickname_badge")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "${stringResource(R.string.user_profile_active_nickname_prefix)} $wakeNickname",
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = ElectricCyan
+                                )
+                            )
+                            Text(
+                                text = preferredVoiceSection.label,
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            )
+                        }
+                    }
+
+                    if (!profileSyncStatus.isNullOrBlank()) {
+                        Text(
+                            text = profileSyncStatus ?: "",
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                color = if (isNicknameSynced) EmeraldSuccess else MaterialTheme.colorScheme.onSurfaceVariant,
+                                fontSize = 11.sp
+                            ),
+                            modifier = Modifier.testTag("profile_sync_status_text")
+                        )
+                    }
+
+                    if (currentUser == null) {
+                        Button(
+                            onClick = { triggerGoogleSignIn() },
+                            enabled = !isSyncBusy,
+                            colors = ButtonDefaults.buttonColors(containerColor = ElectricCyan, contentColor = Slate950),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .minimumInteractiveComponentSize()
+                                .testTag("profile_google_signin_button")
+                        ) {
+                            if (isSyncBusy) {
+                                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = Slate950)
+                                Spacer(modifier = Modifier.width(8.dp))
+                            }
+                            Text(stringResource(R.string.cloud_sync_sign_in), fontWeight = FontWeight.Bold)
+                        }
+                    } else {
+                        FilledTonalButton(
+                            onClick = {
+                                coroutineScope.launch {
+                                    isSavingNickname = true
+                                    val result = CloudSyncManager.saveUserProfileNickname(
+                                        context = context,
+                                        rawNickname = wakeNickname,
+                                        preferredSection = preferredVoiceSection,
+                                        wakeWordEnabled = wakeWordEnabled,
+                                        lockScreenAccessEnabled = lockScreenAccessEnabled
+                                    )
+                                    result.onSuccess { outcome ->
+                                        wakeFeedbackMessage = outcome.statusMessage
+                                    }.onFailure { err ->
+                                        nicknameErrorMessage = err.localizedMessage
+                                            ?: "Unable to sync profile to Firebase."
+                                    }
+                                    isSavingNickname = false
+                                }
+                            },
+                            enabled = !isSavingNickname,
+                            colors = ButtonDefaults.filledTonalButtonColors(
+                                containerColor = EmeraldSuccess.copy(alpha = 0.2f),
+                                contentColor = EmeraldSuccess
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .minimumInteractiveComponentSize()
+                                .testTag("profile_sync_now_button")
+                        ) {
+                            Icon(Icons.Default.Sync, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(stringResource(R.string.user_profile_sync_button), fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+        }
+
         // Dynamic Theme Picker (Dark, Light, High-Contrast)
         item {
             Card(
@@ -358,6 +754,452 @@ fun SettingsScreen(
                                     .testTag("theme_option_${mode.name}")
                             )
                         }
+                    }
+                }
+            }
+        }
+
+        // App Nickname & Voice Wake Activation (Siri / Google Assistant style)
+        item {
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("wake_word_settings_card"),
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                border = BorderStroke(
+                    1.dp,
+                    if (wakeWordEnabled) EmeraldSuccess.copy(alpha = 0.55f) else ElectricCyan.copy(alpha = 0.45f)
+                )
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.RecordVoiceOver,
+                                contentDescription = stringResource(R.string.wake_settings_title),
+                                tint = if (wakeWordEnabled) EmeraldSuccess else ElectricCyan,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = stringResource(R.string.wake_settings_title),
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold)
+                            )
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (wakeWordEnabled) EmeraldSuccess.copy(alpha = 0.16f) else MaterialTheme.colorScheme.surface,
+                            border = BorderStroke(
+                                0.75.dp,
+                                if (wakeWordEnabled) EmeraldSuccess.copy(alpha = 0.5f) else MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)
+                            ),
+                            modifier = Modifier.testTag("wake_status_badge")
+                        ) {
+                            Text(
+                                text = when {
+                                    wakeWordEnabled && wakeStandbyActive -> "Listening"
+                                    wakeWordEnabled -> "Ready"
+                                    else -> "Off"
+                                },
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    color = if (wakeWordEnabled) EmeraldSuccess else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    fontWeight = FontWeight.Bold
+                                ),
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = stringResource(R.string.wake_settings_subtitle),
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedTextField(
+                            value = nicknameDraft,
+                            onValueChange = { updated ->
+                                nicknameDraft = updated.take(32)
+                                if (nicknameErrorMessage != null && AppPreferencesManager.isValidWakeNicknameInput(updated)) {
+                                    nicknameErrorMessage = null
+                                }
+                            },
+                            label = { Text(stringResource(R.string.wake_nickname_label)) },
+                            placeholder = { Text(stringResource(R.string.wake_nickname_placeholder), fontSize = 12.sp) },
+                            isError = nicknameErrorMessage != null,
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                            keyboardActions = KeyboardActions(
+                                onDone = { saveAndActivateNickname(nicknameDraft) }
+                            ),
+                            shape = RoundedCornerShape(12.dp),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = ElectricCyan,
+                                unfocusedBorderColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f),
+                                errorBorderColor = RoseError
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("wake_nickname_input")
+                        )
+                        Button(
+                            onClick = { saveAndActivateNickname(nicknameDraft) },
+                            enabled = nicknameDraft.trim().isNotEmpty() && !isSavingNickname,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = ElectricCyan,
+                                contentColor = Slate950
+                            ),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("save_wake_nickname_button")
+                        ) {
+                            if (isSavingNickname) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(14.dp),
+                                    strokeWidth = 2.dp,
+                                    color = Slate950
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                            }
+                            Text(
+                                text = stringResource(R.string.wake_nickname_save),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+
+                    if (!nicknameErrorMessage.isNullOrBlank()) {
+                        Text(
+                            text = nicknameErrorMessage ?: "",
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                color = RoseError,
+                                fontWeight = FontWeight.Medium,
+                                fontSize = 11.5.sp
+                            ),
+                            modifier = Modifier.testTag("wake_nickname_error")
+                        )
+                    }
+
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        AppPreferencesManager.SUGGESTED_WAKE_NICKNAMES.forEach { preset ->
+                            FilterChip(
+                                selected = wakeNickname.equals(preset, ignoreCase = true),
+                                onClick = { saveAndActivateNickname(preset) },
+                                label = { Text(preset, fontSize = 11.sp) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = ElectricCyan.copy(alpha = 0.22f),
+                                    selectedLabelColor = ElectricCyan
+                                ),
+                                modifier = Modifier.testTag("wake_preset_chip_$preset")
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(R.string.wake_enabled_title),
+                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium)
+                            )
+                            Text(
+                                text = stringResource(R.string.wake_enabled_subtitle),
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    fontSize = 11.sp
+                                )
+                            )
+                        }
+                        Switch(
+                            checked = wakeWordEnabled,
+                            onCheckedChange = { enable ->
+                                val activeNickname = if (AppPreferencesManager.isValidWakeNicknameInput(nicknameDraft)) {
+                                    AppPreferencesManager.setWakeNickname(context, nicknameDraft).also {
+                                        lastObservedWakeNickname = it
+                                        nicknameDraft = it
+                                    }
+                                } else {
+                                    wakeNickname
+                                }
+                                if (enable) {
+                                    if (ListeningStateManager.hasRecordAudioPermission(context)) {
+                                        AppPreferencesManager.setWakeWordEnabled(context, true)
+                                        ListeningStateManager.startWakeWordStandby(context)
+                                        wakeFeedbackMessage = "Listening for \"$activeNickname\" — call it anytime!"
+                                    } else {
+                                        val perms = mutableListOf(Manifest.permission.RECORD_AUDIO)
+                                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                            perms.add(Manifest.permission.POST_NOTIFICATIONS)
+                                        }
+                                        wakePermissionLauncher.launch(perms.toTypedArray())
+                                    }
+                                } else {
+                                    AppPreferencesManager.setWakeWordEnabled(context, false)
+                                    ListeningStateManager.stopWakeWordStandby(context)
+                                    wakeFeedbackMessage = "Hands-free nickname wake listener turned off."
+                                }
+                                syncProfilePreferencesToCloud(activeNickname)
+                            },
+                            colors = SwitchDefaults.colors(checkedThumbColor = EmeraldSuccess),
+                            modifier = Modifier.testTag("wake_word_enabled_switch")
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(R.string.wake_auto_voice_title),
+                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium)
+                            )
+                            Text(
+                                text = stringResource(R.string.wake_auto_voice_subtitle),
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    fontSize = 11.sp
+                                )
+                            )
+                        }
+                        Switch(
+                            checked = wakeAutoLaunchVoice,
+                            onCheckedChange = { AppPreferencesManager.setWakeWordAutoLaunchVoice(context, it) },
+                            colors = SwitchDefaults.colors(checkedThumbColor = ElectricCyan),
+                            modifier = Modifier.testTag("wake_auto_voice_switch")
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(R.string.wake_sound_title),
+                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium)
+                            )
+                            Text(
+                                text = stringResource(R.string.wake_sound_subtitle),
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    fontSize = 11.sp
+                                )
+                            )
+                            lastWakeSoundEvent?.let { evt ->
+                                val cueLabel = when (evt.cue) {
+                                    WakeSoundCue.START_LISTENING -> "Start-listening chime played"
+                                    WakeSoundCue.STOP_LISTENING -> "Stop-listening chime played"
+                                    WakeSoundCue.WAKE_ACTIVATED -> "Wake activation chime played"
+                                }
+                                Text(
+                                    text = "Last chime: $cueLabel",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        color = ElectricCyan,
+                                        fontSize = 10.5.sp
+                                    ),
+                                    modifier = Modifier.testTag("wake_last_sound_label")
+                                )
+                            }
+                        }
+                        Switch(
+                            checked = wakeSoundEnabled,
+                            onCheckedChange = { enabled ->
+                                AppPreferencesManager.setWakeSoundFeedbackEnabled(context, enabled)
+                                if (enabled) {
+                                    WakeSoundEffectPlayer.playStartListeningCue(context)
+                                    wakeFeedbackMessage = "Subtle start/stop wake chimes enabled."
+                                } else {
+                                    wakeFeedbackMessage = "Wake listening sound chimes muted."
+                                }
+                            },
+                            colors = SwitchDefaults.colors(checkedThumbColor = ElectricCyan),
+                            modifier = Modifier.testTag("wake_sound_feedback_switch")
+                        )
+                    }
+
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = stringResource(R.string.wake_target_section_title),
+                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium)
+                        )
+                        Text(
+                            text = stringResource(R.string.wake_target_section_subtitle),
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                fontSize = 11.sp
+                            )
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            FilterChip(
+                                selected = preferredVoiceSection == VoiceTargetSection.LIVE_SENSE,
+                                onClick = {
+                                    ListeningStateManager.switchActiveVoiceSection(
+                                        context = context,
+                                        section = VoiceTargetSection.LIVE_SENSE,
+                                        startMicNow = false,
+                                        navigateToSection = false
+                                    )
+                                    wakeFeedbackMessage = "Nickname wake & mic target set to Live Sense."
+                                    syncProfilePreferencesToCloud()
+                                },
+                                label = { Text(stringResource(R.string.section_live_sense), fontSize = 12.sp) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = ElectricCyan.copy(alpha = 0.22f),
+                                    selectedLabelColor = ElectricCyan
+                                ),
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("settings_wake_section_live_sense")
+                            )
+                            FilterChip(
+                                selected = preferredVoiceSection == VoiceTargetSection.ANSWERS,
+                                onClick = {
+                                    ListeningStateManager.switchActiveVoiceSection(
+                                        context = context,
+                                        section = VoiceTargetSection.ANSWERS,
+                                        startMicNow = false,
+                                        navigateToSection = false
+                                    )
+                                    wakeFeedbackMessage = "Nickname wake & mic target set to Answers."
+                                    syncProfilePreferencesToCloud()
+                                },
+                                label = { Text(stringResource(R.string.section_answers), fontSize = 12.sp) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = EmeraldSuccess.copy(alpha = 0.22f),
+                                    selectedLabelColor = EmeraldSuccess
+                                ),
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("settings_wake_section_answers")
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(R.string.wake_lockscreen_title),
+                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium)
+                            )
+                            Text(
+                                text = stringResource(R.string.wake_lockscreen_subtitle),
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    fontSize = 11.sp
+                                )
+                            )
+                        }
+                        Switch(
+                            checked = lockScreenAccessEnabled,
+                            onCheckedChange = { enabled ->
+                                AppPreferencesManager.setLockScreenAccessEnabled(context, enabled)
+                                wakeFeedbackMessage = if (enabled) {
+                                    "Lock-screen wake & hands-free mic enabled."
+                                } else {
+                                    "Lock-screen auto-wake disabled."
+                                }
+                                syncProfilePreferencesToCloud()
+                            },
+                            colors = SwitchDefaults.colors(checkedThumbColor = EmeraldSuccess),
+                            modifier = Modifier.testTag("wake_lockscreen_switch")
+                        )
+                    }
+
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        FilledTonalButton(
+                            onClick = {
+                                val targetNickname = if (AppPreferencesManager.isValidWakeNicknameInput(nicknameDraft)) {
+                                    AppPreferencesManager.setWakeNickname(context, nicknameDraft).also {
+                                        lastObservedWakeNickname = it
+                                        nicknameDraft = it
+                                    }
+                                } else {
+                                    wakeNickname
+                                }
+                                AppPreferencesManager.setWakeWordEnabled(context, true)
+                                ListeningStateManager.triggerWakeByNickname(context, "Hey $targetNickname")
+                                wakeFeedbackMessage = "Triggered wake activation for \"$targetNickname\"!"
+                            },
+                            colors = ButtonDefaults.filledTonalButtonColors(
+                                containerColor = ElectricCyan.copy(alpha = 0.2f),
+                                contentColor = ElectricCyan
+                            ),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("test_wake_phrase_button")
+                        ) {
+                            Icon(Icons.Default.RecordVoiceOver, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(stringResource(R.string.wake_test_button), fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+
+                        OutlinedButton(
+                            onClick = {
+                                runCatching {
+                                    context.startActivity(Intent(Settings.ACTION_VOICE_INPUT_SETTINGS))
+                                }.onFailure {
+                                    Toast.makeText(
+                                        context,
+                                        "Open Android Settings > Apps > Default apps > Digital assistant app to choose DoubtSense.",
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                }
+                            },
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("open_assistant_settings_button")
+                        ) {
+                            Text("System Assistant App", fontSize = 12.sp)
+                        }
+                    }
+
+                    if (!wakeFeedbackMessage.isNullOrBlank()) {
+                        Text(
+                            text = wakeFeedbackMessage ?: "",
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                color = EmeraldSuccess,
+                                fontWeight = FontWeight.Medium,
+                                fontSize = 11.5.sp
+                            ),
+                            modifier = Modifier.testTag("wake_feedback_message")
+                        )
                     }
                 }
             }
@@ -594,26 +1436,32 @@ fun SettingsScreen(
                     ) {
                         FilterChip(
                             selected = clarificationMode == "PRIVATE",
-                            onClick = { ListeningStateManager.setClarificationMode("PRIVATE") },
+                            onClick = { ListeningStateManager.setClarificationMode("PRIVATE", context) },
                             label = {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Icon(Icons.Default.Person, contentDescription = null, modifier = Modifier.size(13.dp))
                                     Spacer(modifier = Modifier.width(4.dp))
                                     Text("Mode A: Private", fontSize = 12.sp)
                                 }
-                            }
+                            },
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("clarification_mode_PRIVATE")
                         )
 
                         FilterChip(
                             selected = clarificationMode == "CONVERSATION",
-                            onClick = { ListeningStateManager.setClarificationMode("CONVERSATION") },
+                            onClick = { ListeningStateManager.setClarificationMode("CONVERSATION", context) },
                             label = {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Icon(Icons.Default.Forum, contentDescription = null, modifier = Modifier.size(13.dp))
                                     Spacer(modifier = Modifier.width(4.dp))
                                     Text("Mode B: Classroom Discussion", fontSize = 12.sp)
                                 }
-                            }
+                            },
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("clarification_mode_CONVERSATION")
                         )
                     }
 
@@ -677,7 +1525,10 @@ fun SettingsScreen(
                         }
                         Switch(
                             checked = batterySaverMode,
-                            onCheckedChange = { AppPreferencesManager.setBatterySaverMode(context, it) },
+                            onCheckedChange = {
+                                AppPreferencesManager.setBatterySaverMode(context, it)
+                                ListeningStateManager.refreshWakePowerPolicy(context)
+                            },
                             colors = SwitchDefaults.colors(checkedThumbColor = AmberWarning),
                             modifier = Modifier.testTag("battery_saver_switch")
                         )
@@ -698,13 +1549,14 @@ fun SettingsScreen(
                                     modifier = Modifier.size(15.dp)
                                 )
                                 Spacer(modifier = Modifier.width(6.dp))
+                                val totalSavedOffline = maxOf(fullCachedCount, cachedOfflineCount)
                                 Text(
-                                    text = "Offline Mode ($cachedOfflineCount/10 cached)",
+                                    text = "Offline Mode ($totalSavedOffline cached)",
                                     style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium)
                                 )
                             }
                             Text(
-                                text = "Caches the 10 most recent AI answers locally for offline access.",
+                                text = "Caches up to 200 answered questions locally ($cachedOfflineCount/10 quick lookup) so history works without internet.",
                                 style = MaterialTheme.typography.bodySmall.copy(
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     fontSize = 11.sp
@@ -719,11 +1571,12 @@ fun SettingsScreen(
                         )
                     }
 
-                    if (cachedOfflineCount > 0) {
+                    if (fullCachedCount > 0 || cachedOfflineCount > 0) {
                         OutlinedButton(
                             onClick = {
                                 OfflineResponseCache.clearCache(context)
                                 cachedOfflineCount = 0
+                                fullCachedCount = 0
                                 Toast.makeText(context, "Cleared offline response cache", Toast.LENGTH_SHORT).show()
                             },
                             modifier = Modifier.testTag("clear_offline_cache_button")
@@ -789,6 +1642,145 @@ fun SettingsScreen(
             }
         }
 
+        // Power Saver Mode & Idle Wake-Word Sensitivity
+        item {
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("power_saver_card"),
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                border = BorderStroke(
+                    1.dp,
+                    if (powerSaverMode) EmeraldSuccess.copy(alpha = 0.55f) else AmberWarning.copy(alpha = 0.4f)
+                )
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Default.BatterySaver,
+                            contentDescription = null,
+                            tint = if (powerSaverMode) EmeraldSuccess else AmberWarning,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = stringResource(R.string.power_saver_mode_title),
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold)
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Idle Sensitivity Throttling",
+                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium)
+                            )
+                            Text(
+                                text = stringResource(R.string.power_saver_mode_subtitle),
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    fontSize = 11.sp
+                                )
+                            )
+                        }
+                        Switch(
+                            checked = powerSaverMode,
+                            onCheckedChange = { enabled ->
+                                AppPreferencesManager.setPowerSaverMode(context, enabled)
+                                ListeningStateManager.refreshWakePowerPolicy(context)
+                            },
+                            colors = SwitchDefaults.colors(checkedThumbColor = EmeraldSuccess),
+                            modifier = Modifier.testTag("power_saver_switch")
+                        )
+                    }
+
+                    Text(
+                        text = stringResource(R.string.wake_sensitivity_title),
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    )
+                    Text(
+                        text = stringResource(R.string.wake_sensitivity_subtitle),
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            fontSize = 11.sp
+                        )
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        WakeSensitivityLevel.entries.forEach { level ->
+                            FilterChip(
+                                selected = wakeSensitivity == level,
+                                onClick = {
+                                    AppPreferencesManager.setWakeSensitivity(context, level)
+                                    ListeningStateManager.refreshWakePowerPolicy(context)
+                                },
+                                label = { Text(level.label, fontSize = 12.sp) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = if (level == WakeSensitivityLevel.LOW_POWER) {
+                                        EmeraldSuccess.copy(alpha = 0.22f)
+                                    } else {
+                                        ElectricCyan.copy(alpha = 0.22f)
+                                    },
+                                    selectedLabelColor = if (level == WakeSensitivityLevel.LOW_POWER) {
+                                        EmeraldSuccess
+                                    } else {
+                                        ElectricCyan
+                                    }
+                                ),
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("wake_sensitivity_chip_${level.name}")
+                            )
+                        }
+                    }
+
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(
+                            1.dp,
+                            if (wakePowerPolicy.isPowerSaverThrottled) EmeraldSuccess.copy(alpha = 0.5f)
+                            else MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .semantics(mergeDescendants = true) {}
+                            .testTag("wake_power_policy_status")
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = "Effective Sensitivity: ${wakePowerPolicy.effectiveSensitivity.label} • State: ${wakePowerPolicy.idleReason}",
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (wakePowerPolicy.isPowerSaverThrottled) EmeraldSuccess else ElectricCyan
+                                )
+                            )
+                            Text(
+                                text = "Partial scanning: ${if (wakePowerPolicy.scanPartialResults) "On" else "Paused"} • Restart cooldown: ${wakePowerPolicy.restartCooldownMs}ms • Wake lock: ${if (wakePowerPolicy.holdContinuousWakeLock) "Standard" else "Released"}",
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    fontSize = 11.sp
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
         // Battery Optimization & Low-Power Background Mode
         item {
             Card(
@@ -834,8 +1826,9 @@ fun SettingsScreen(
                         }
                         Switch(
                             checked = lowPowerMode,
-                            onCheckedChange = { ListeningStateManager.setLowPowerMode(it) },
-                            colors = SwitchDefaults.colors(checkedThumbColor = AmberWarning)
+                            onCheckedChange = { ListeningStateManager.setLowPowerMode(it, context) },
+                            colors = SwitchDefaults.colors(checkedThumbColor = AmberWarning),
+                            modifier = Modifier.testTag("low_power_mode_switch")
                         )
                     }
 
@@ -898,7 +1891,10 @@ fun SettingsScreen(
                                         }
                                     },
                                     border = BorderStroke(1.dp, AmberWarning),
-                                    modifier = Modifier.align(Alignment.End)
+                                    modifier = Modifier
+                                        .align(Alignment.End)
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("exempt_battery_button")
                                 ) {
                                     Text("Exempt from Optimization", color = AmberWarning, fontSize = 11.sp)
                                 }
@@ -978,32 +1974,7 @@ fun SettingsScreen(
                             )
                         )
                         Button(
-                            onClick = {
-                                val auth = firebaseAuth
-                                if (auth == null) {
-                                    cloudSyncStatus = "Google Sign-In unavailable in this environment."
-                                    return@Button
-                                }
-                                coroutineScope.launch {
-                                    isSyncBusy = true
-                                    cloudSyncStatus = "Signing in with Google..."
-                                    when (val outcome = GoogleAuthHelper.signInInteractive(context, auth)) {
-                                        is GoogleSignInOutcome.Success -> {
-                                            currentUser = outcome.user
-                                            val repo = ListeningStateManager.getRepository(context)
-                                            CloudSyncManager.bindAuthenticatedSession(context, repo, outcome.user)
-                                            cloudSyncStatus = "Signed in as ${outcome.user.email ?: outcome.user.displayName ?: "Google User"}"
-                                        }
-                                        is GoogleSignInOutcome.Cancelled -> {
-                                            cloudSyncStatus = "Sign-in cancelled"
-                                        }
-                                        is GoogleSignInOutcome.Error -> {
-                                            cloudSyncStatus = outcome.message
-                                        }
-                                    }
-                                    isSyncBusy = false
-                                }
-                            },
+                            onClick = { triggerGoogleSignIn() },
                             enabled = !isSyncBusy,
                             colors = ButtonDefaults.buttonColors(containerColor = ElectricCyan, contentColor = Slate950),
                             modifier = Modifier
@@ -1161,7 +2132,6 @@ fun SettingsScreen(
                                 onClick = {
                                     coroutineScope.launch {
                                         CloudSyncManager.signOut(context)
-                                        currentUser = null
                                         cloudSyncStatus = "Signed out"
                                     }
                                 },
@@ -1217,11 +2187,14 @@ fun SettingsScreen(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        listOf("Concise", "Balanced", "In-Depth").forEach { depth ->
+                        AppPreferencesManager.EXPLANATION_DEPTH_OPTIONS.forEach { depth ->
                             FilterChip(
                                 selected = explanationDepth == depth,
-                                onClick = { explanationDepth = depth },
-                                label = { Text(depth, fontSize = 12.sp) }
+                                onClick = { AppPreferencesManager.setExplanationDepth(context, depth) },
+                                label = { Text(depth, fontSize = 12.sp) },
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("explanation_depth_$depth")
                             )
                         }
                     }
@@ -1350,8 +2323,9 @@ fun SettingsScreen(
                         }
                         Switch(
                             checked = notifySummaries,
-                            onCheckedChange = { notifySummaries = it },
-                            colors = SwitchDefaults.colors(checkedThumbColor = ElectricCyan)
+                            onCheckedChange = { AppPreferencesManager.setNotifySummaries(context, it) },
+                            colors = SwitchDefaults.colors(checkedThumbColor = ElectricCyan),
+                            modifier = Modifier.testTag("notify_summaries_switch")
                         )
                     }
 
@@ -1377,8 +2351,9 @@ fun SettingsScreen(
                         }
                         Switch(
                             checked = vibrationFeedback,
-                            onCheckedChange = { vibrationFeedback = it },
-                            colors = SwitchDefaults.colors(checkedThumbColor = ElectricCyan)
+                            onCheckedChange = { AppPreferencesManager.setVibrationFeedback(context, it) },
+                            colors = SwitchDefaults.colors(checkedThumbColor = ElectricCyan),
+                            modifier = Modifier.testTag("vibration_feedback_switch")
                         )
                     }
 

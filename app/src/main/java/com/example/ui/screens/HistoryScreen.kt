@@ -90,12 +90,14 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.example.R
 import com.example.ai.AnswerEngine
+import com.example.data.local.OfflineResponseCache
 import com.example.data.model.ConversationSession
 import com.example.data.model.DoubtItem
 import com.example.data.remote.CloudSyncManager
@@ -137,6 +139,12 @@ enum class DateFilterOption(val label: String) {
     LAST_7_DAYS("Recent (7d)")
 }
 
+enum class ConversationSearchScope {
+    ALL,
+    KEYWORDS,
+    IDENTIFIED_DOUBTS
+}
+
 @Composable
 fun HistoryScreen(
     targetDoubtId: Long? = null,
@@ -155,19 +163,59 @@ fun HistoryScreen(
     val allSessions by repository.allSessions.collectAsState(initial = emptyList())
     val customTags by AppPreferencesManager.customTags.collectAsState()
     val aiLanguage by AppPreferencesManager.aiResponseLanguage.collectAsState()
+    val offlineModePref by AppPreferencesManager.offlineMode.collectAsState()
+    val offlineCachedResults by OfflineResponseCache.offlineHistoryFlow.collectAsState()
     val cloudSyncState by CloudSyncManager.syncState.collectAsState()
     val answerEngine = remember { AnswerEngine() }
     val coroutineScope = rememberCoroutineScope()
     var isAuthActionBusy by remember { mutableStateOf(false) }
     var authActionMessage by remember { mutableStateOf<String?>(null) }
 
+    var isNetworkConnected by remember { mutableStateOf(true) }
+    val isOffline = offlineModePref || !isNetworkConnected
+
+    LaunchedEffect(Unit) {
+        val (connected, _) = withContext(Dispatchers.IO) {
+            OfflineResponseCache.isNetworkAvailable(context) to OfflineResponseCache.getAllCachedHistory(context)
+        }
+        isNetworkConnected = connected
+    }
+
+    LaunchedEffect(allDoubts) {
+        if (allDoubts.isNotEmpty()) {
+            withContext(Dispatchers.IO) {
+                OfflineResponseCache.syncFromDoubts(context, allDoubts)
+            }
+        }
+    }
+
+    val effectiveDoubts = remember(allDoubts, offlineCachedResults) {
+        if (offlineCachedResults.isEmpty()) {
+            allDoubts
+        } else {
+            val seenIds = allDoubts.mapNotNull { it.id.takeIf { id -> id > 0L } }.toHashSet()
+            val seenSnippets = allDoubts.map { it.doubtSnippet.trim().lowercase() }.toHashSet()
+            val cachedOnly = offlineCachedResults.mapNotNull { cached ->
+                val snippetKey = cached.query.trim().lowercase()
+                if ((cached.doubtId > 0L && cached.doubtId in seenIds) || snippetKey in seenSnippets) {
+                    null
+                } else {
+                    cached.toDoubtItem(conversationalContext = "Offline Answer Cache")
+                }
+            }
+            allDoubts + cachedOnly
+        }
+    }
+
     var searchQuery by remember { mutableStateOf("") }
+    var searchScope by remember { mutableStateOf(ConversationSearchScope.ALL) }
     var selectedCategory by remember(initialCategoryFilter) { mutableStateOf(initialCategoryFilter) }
     var selectedTagFilter by remember(initialTagFilter) { mutableStateOf(initialTagFilter) }
     var selectedTopic by remember { mutableStateOf<String?>(null) }
     var dateFilter by remember { mutableStateOf(DateFilterOption.ALL) }
     var showOnlyStarred by remember { mutableStateOf(false) }
     var showOnlyAmbiguous by remember { mutableStateOf(false) }
+    var showOnlyWithDoubts by remember { mutableStateOf(false) }
     var showClearConfirmDialog by remember { mutableStateOf(false) }
     var showTrendChart by remember { mutableStateOf(false) }
     var selectedSessionIdForDetail by remember { mutableStateOf<Long?>(null) }
@@ -253,8 +301,8 @@ fun HistoryScreen(
         }
     }
 
-    val topicFrequencies = remember(allDoubts) {
-        allDoubts.groupingBy { it.topic }.eachCount().toList().sortedByDescending { it.second }
+    val topicFrequencies = remember(effectiveDoubts) {
+        effectiveDoubts.groupingBy { it.topic }.eachCount().toList().sortedByDescending { it.second }
     }
 
     val allAvailableTagLabels = remember(customTags, allSessions) {
@@ -270,28 +318,55 @@ fun HistoryScreen(
         }
     }
 
+    val doubtsBySessionId = remember(effectiveDoubts) {
+        effectiveDoubts.filter { it.sessionId > 0L }.groupBy { it.sessionId }
+    }
+
     val filteredSessions = remember(
         allSessions,
+        doubtsBySessionId,
         searchQuery,
+        searchScope,
         selectedCategory,
         selectedTagFilter,
         dateFilter,
-        showOnlyStarred
+        showOnlyStarred,
+        showOnlyWithDoubts
     ) {
         val base = allSessions.filter { session ->
+            val linkedDoubts = doubtsBySessionId[session.id].orEmpty()
             val matchesCat = selectedCategory == null || session.category.equals(selectedCategory, ignoreCase = true)
             val matchesTag = selectedTagFilter == null || session.hasTag(selectedTagFilter!!)
             val matchesDate = matchesDateFilter(session.startTime, dateFilter)
             val matchesStar = !showOnlyStarred || session.isPinned
-            matchesCat && matchesTag && matchesDate && matchesStar
+            val matchesHasDoubts = !showOnlyWithDoubts || session.doubtCount > 0 || linkedDoubts.isNotEmpty()
+            matchesCat && matchesTag && matchesDate && matchesStar && matchesHasDoubts
         }
         val searched = if (searchQuery.isBlank()) {
             base
         } else {
             val rankedSemantic = SemanticSearchHelper.rankBySemanticAndKeyword(base, searchQuery) { s ->
-                "${s.title} ${s.category} ${s.customTag} ${s.transcriptPreview} ${s.transcriptJson} ${s.summary}"
+                val linked = doubtsBySessionId[s.id].orEmpty()
+                val doubtTokens = linked.joinToString(" ") { d ->
+                    "${d.topic} ${d.subject} ${d.doubtSnippet} ${d.importantConcepts} ${d.quickAnswer} ${d.notificationSummary}"
+                }
+                when (searchScope) {
+                    ConversationSearchScope.KEYWORDS ->
+                        "${s.title} ${s.category} ${s.customTag} ${s.transcriptPreview} ${s.transcriptJson} ${s.summary}"
+                    ConversationSearchScope.IDENTIFIED_DOUBTS ->
+                        doubtTokens
+                    ConversationSearchScope.ALL ->
+                        "${s.title} ${s.category} ${s.customTag} ${s.transcriptPreview} ${s.transcriptJson} ${s.summary} $doubtTokens"
+                }
             }
-            val dateOrExactMatches = base.filter { matchesSessionQuery(it, searchQuery) }
+            val dateOrExactMatches = base.filter { session ->
+                matchesSessionQueryWithDoubts(
+                    session = session,
+                    query = searchQuery,
+                    linkedDoubts = doubtsBySessionId[session.id].orEmpty(),
+                    searchScope = searchScope
+                )
+            }
             (dateOrExactMatches + rankedSemantic).distinctBy { it.id }
         }
         searched.sortedWith(
@@ -301,7 +376,7 @@ fun HistoryScreen(
     }
 
     val filteredDoubts = remember(
-        allDoubts,
+        effectiveDoubts,
         searchQuery,
         selectedCategory,
         selectedTagFilter,
@@ -310,7 +385,7 @@ fun HistoryScreen(
         showOnlyStarred,
         showOnlyAmbiguous
     ) {
-        val base = allDoubts.filter { item ->
+        val base = effectiveDoubts.filter { item ->
             val matchesCat = selectedCategory == null || item.subject.equals(selectedCategory, ignoreCase = true) ||
                 item.topic.contains(selectedCategory!!, ignoreCase = true)
             val matchesTag = selectedTagFilter == null ||
@@ -329,7 +404,7 @@ fun HistoryScreen(
                 "${d.topic} ${d.subject} ${d.customTag} ${d.doubtSnippet} ${d.quickAnswer} ${d.detailedAnswer} ${d.importantConcepts} ${d.oneSentenceSummary}"
             }
             val dateOrExactMatches = base.filter { matchesDoubtQuery(it, searchQuery) }
-            (dateOrExactMatches + rankedSemantic).distinctBy { it.id }
+            (dateOrExactMatches + rankedSemantic).distinctBy { it.id to it.doubtSnippet }
         }
         DoubtRepository.sortWithPinnedFirst(searched)
     }
@@ -340,7 +415,8 @@ fun HistoryScreen(
         selectedTopic != null ||
         dateFilter != DateFilterOption.ALL ||
         showOnlyStarred ||
-        showOnlyAmbiguous
+        showOnlyAmbiguous ||
+        showOnlyWithDoubts
 
     Column(
         modifier = modifier
@@ -358,6 +434,8 @@ fun HistoryScreen(
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = "Conversation Logs",
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                     style = MaterialTheme.typography.titleLarge.copy(
                         fontWeight = FontWeight.Bold,
                         color = MaterialTheme.colorScheme.onBackground
@@ -365,6 +443,8 @@ fun HistoryScreen(
                 )
                 Text(
                     text = "${filteredSessions.size} sessions • ${filteredDoubts.size} doubts",
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                     style = MaterialTheme.typography.bodySmall.copy(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -388,7 +468,7 @@ fun HistoryScreen(
                     Text("Trend", fontSize = 12.sp)
                 }
 
-                if (allDoubts.isNotEmpty() || allSessions.isNotEmpty()) {
+                if (effectiveDoubts.isNotEmpty() || allSessions.isNotEmpty()) {
                     var showExportMenu by remember { mutableStateOf(false) }
                     Box {
                         OutlinedButton(
@@ -414,7 +494,7 @@ fun HistoryScreen(
                                 text = { Text(stringResource(R.string.export_analysis_pdf)) },
                                 onClick = {
                                     showExportMenu = false
-                                    val exportDoubts = filteredDoubts.ifEmpty { allDoubts }
+                                    val exportDoubts = filteredDoubts.ifEmpty { effectiveDoubts }
                                     val exportSessions = filteredSessions.ifEmpty { allSessions }
                                     ShareHelper.exportHistoryWithSessionAnalysis(
                                         context = context,
@@ -433,7 +513,7 @@ fun HistoryScreen(
                                 },
                                 onClick = {
                                     showExportMenu = false
-                                    val exportDoubts = filteredDoubts.ifEmpty { allDoubts }
+                                    val exportDoubts = filteredDoubts.ifEmpty { effectiveDoubts }
                                     val exportSessions = filteredSessions.ifEmpty { allSessions }
                                     val turns = exportSessions.flatMap { s ->
                                         val sTurns = s.getTranscriptTurns()
@@ -456,7 +536,7 @@ fun HistoryScreen(
                                 },
                                 onClick = {
                                     showExportMenu = false
-                                    val exportDoubts = filteredDoubts.ifEmpty { allDoubts }
+                                    val exportDoubts = filteredDoubts.ifEmpty { effectiveDoubts }
                                     val exportSessions = filteredSessions.ifEmpty { allSessions }
                                     val turns = exportSessions.flatMap { s ->
                                         val sTurns = s.getTranscriptTurns()
@@ -477,7 +557,7 @@ fun HistoryScreen(
                                 text = { Text(stringResource(R.string.export_analysis_txt)) },
                                 onClick = {
                                     showExportMenu = false
-                                    val exportDoubts = filteredDoubts.ifEmpty { allDoubts }
+                                    val exportDoubts = filteredDoubts.ifEmpty { effectiveDoubts }
                                     val exportSessions = filteredSessions.ifEmpty { allSessions }
                                     ShareHelper.exportHistoryWithSessionAnalysis(
                                         context = context,
@@ -511,15 +591,20 @@ fun HistoryScreen(
 
         Spacer(modifier = Modifier.height(10.dp))
 
-        // Top Search Bar (filters by semantic concepts, keyword, or date)
+        // Top Search Bar (filters past conversations by keyword, identified doubt, or date)
         OutlinedTextField(
             value = searchQuery,
             onValueChange = { searchQuery = it },
-            placeholder = { Text("Semantic or keyword search (e.g. 'fast code', 'Today', 'Trees')...") },
+            placeholder = {
+                Text(
+                    text = stringResource(R.string.history_search_placeholder),
+                    maxLines = 1
+                )
+            },
             leadingIcon = {
                 Icon(
                     imageVector = Icons.Default.Search,
-                    contentDescription = "Search sessions and doubts by concept, keyword, or date",
+                    contentDescription = stringResource(R.string.cd_history_search_input),
                     tint = if (searchQuery.isNotEmpty()) ElectricCyan else MaterialTheme.colorScheme.onSurfaceVariant
                 )
             },
@@ -531,7 +616,10 @@ fun HistoryScreen(
                             .size(48.dp)
                             .testTag("clear_search_query_button")
                     ) {
-                        Icon(Icons.Default.Clear, contentDescription = "Clear search query")
+                        Icon(
+                            imageVector = Icons.Default.Clear,
+                            contentDescription = stringResource(R.string.cd_clear_history_search)
+                        )
                     }
                 }
             },
@@ -547,6 +635,48 @@ fun HistoryScreen(
                 .fillMaxWidth()
                 .testTag("history_search_input")
         )
+
+        if (selectedTab == 0 && searchQuery.isNotBlank()) {
+            Spacer(modifier = Modifier.height(6.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                FilterChip(
+                    selected = searchScope == ConversationSearchScope.ALL,
+                    onClick = { searchScope = ConversationSearchScope.ALL },
+                    label = { Text(stringResource(R.string.search_scope_all), fontSize = 11.sp) },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = ElectricCyan.copy(alpha = 0.2f),
+                        selectedLabelColor = ElectricCyan
+                    ),
+                    modifier = Modifier.testTag("search_scope_all")
+                )
+                FilterChip(
+                    selected = searchScope == ConversationSearchScope.KEYWORDS,
+                    onClick = { searchScope = ConversationSearchScope.KEYWORDS },
+                    label = { Text(stringResource(R.string.search_scope_keywords), fontSize = 11.sp) },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = ElectricCyan.copy(alpha = 0.2f),
+                        selectedLabelColor = ElectricCyan
+                    ),
+                    modifier = Modifier.testTag("search_scope_keywords")
+                )
+                FilterChip(
+                    selected = searchScope == ConversationSearchScope.IDENTIFIED_DOUBTS,
+                    onClick = { searchScope = ConversationSearchScope.IDENTIFIED_DOUBTS },
+                    label = { Text(stringResource(R.string.search_scope_doubts), fontSize = 11.sp) },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = AmberWarning.copy(alpha = 0.22f),
+                        selectedLabelColor = AmberWarning
+                    ),
+                    modifier = Modifier.testTag("search_scope_doubts")
+                )
+            }
+        }
 
         Spacer(modifier = Modifier.height(8.dp))
 
@@ -658,6 +788,19 @@ fun HistoryScreen(
                 )
             }
 
+            if (selectedTab == 0) {
+                FilterChip(
+                    selected = showOnlyWithDoubts,
+                    onClick = { showOnlyWithDoubts = !showOnlyWithDoubts },
+                    label = { Text(stringResource(R.string.filter_with_doubts), fontSize = 11.sp) },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = AmberWarning.copy(alpha = 0.22f),
+                        selectedLabelColor = AmberWarning
+                    ),
+                    modifier = Modifier.testTag("filter_with_doubts")
+                )
+            }
+
             if (selectedTab == 1) {
                 FilterChip(
                     selected = showOnlyAmbiguous,
@@ -687,12 +830,14 @@ fun HistoryScreen(
                 TextButton(
                     onClick = {
                         searchQuery = ""
+                        searchScope = ConversationSearchScope.ALL
                         selectedCategory = null
                         selectedTagFilter = null
                         selectedTopic = null
                         dateFilter = DateFilterOption.ALL
                         showOnlyStarred = false
                         showOnlyAmbiguous = false
+                        showOnlyWithDoubts = false
                         onClearInitialCategory()
                         onClearInitialTag()
                     },
@@ -788,7 +933,7 @@ fun HistoryScreen(
             exit = fadeOut()
         ) {
             DoubtIntensityTrendChart(
-                doubts = allDoubts,
+                doubts = effectiveDoubts,
                 sessions = allSessions,
                 modifier = Modifier.padding(vertical = 8.dp)
             )
@@ -834,6 +979,69 @@ fun HistoryScreen(
                             fontWeight = FontWeight.SemiBold
                         )
                     )
+                }
+            }
+        }
+
+        if (isOffline) {
+            Spacer(modifier = Modifier.height(4.dp))
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = NeonViolet.copy(alpha = 0.14f),
+                border = BorderStroke(1.dp, NeonViolet.copy(alpha = 0.45f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("history_offline_status_banner")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.CloudOff,
+                            contentDescription = null,
+                            tint = NeonViolet,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Column {
+                            Text(
+                                text = "${stringResource(R.string.offline_history_banner_title)} • ${effectiveDoubts.size} cached",
+                                style = MaterialTheme.typography.labelMedium.copy(
+                                    color = NeonViolet,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            )
+                            Text(
+                                text = stringResource(R.string.offline_history_banner_subtitle),
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    fontSize = 11.sp
+                                ),
+                                maxLines = 1
+                            )
+                        }
+                    }
+                    if (selectedTab != 1 && effectiveDoubts.isNotEmpty()) {
+                        TextButton(
+                            onClick = { selectedTab = 1 },
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("history_view_cached_answers_button")
+                        ) {
+                            Text(
+                                text = stringResource(R.string.offline_cache_view_answers),
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = ElectricCyan
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -901,10 +1109,12 @@ fun HistoryScreen(
                             searchQuery = searchQuery,
                             onResetFilters = {
                                 searchQuery = ""
+                                searchScope = ConversationSearchScope.ALL
                                 selectedCategory = null
                                 selectedTagFilter = null
                                 dateFilter = DateFilterOption.ALL
                                 showOnlyStarred = false
+                                showOnlyWithDoubts = false
                                 onClearInitialCategory()
                                 onClearInitialTag()
                             },
@@ -943,6 +1153,11 @@ fun HistoryScreen(
                                     SessionLogCard(
                                         session = session,
                                         searchQuery = searchQuery,
+                                        linkedDoubts = doubtsBySessionId[session.id].orEmpty(),
+                                        onClickDoubtTopic = { topic ->
+                                            searchQuery = topic
+                                            searchScope = ConversationSearchScope.IDENTIFIED_DOUBTS
+                                        },
                                         availableTags = allAvailableTagLabels,
                                         isSelected = selectedSessionForDetail?.id == session.id,
                                         onOpenDetail = { selectedSessionIdForDetail = session.id },
@@ -1065,6 +1280,11 @@ fun HistoryScreen(
                                 SessionLogCard(
                                     session = session,
                                     searchQuery = searchQuery,
+                                    linkedDoubts = doubtsBySessionId[session.id].orEmpty(),
+                                    onClickDoubtTopic = { topic ->
+                                        searchQuery = topic
+                                        searchScope = ConversationSearchScope.IDENTIFIED_DOUBTS
+                                    },
                                     availableTags = allAvailableTagLabels,
                                     isSelected = selectedSessionForDetail?.id == session.id,
                                     onOpenDetail = { selectedSessionIdForDetail = session.id },
@@ -1224,7 +1444,7 @@ fun HistoryScreen(
                                 onClearInitialCategory()
                             },
                             onSeedSamples = { ListeningStateManager.seedSampleSessions(context) },
-                            showSeedButton = allDoubts.isEmpty(),
+                            showSeedButton = effectiveDoubts.isEmpty(),
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .weight(1f)
@@ -1232,17 +1452,28 @@ fun HistoryScreen(
                     }
                 } else {
                     LazyColumn(
-                        modifier = Modifier.fillMaxSize(),
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .testTag("doubts_lazy_column"),
                         verticalArrangement = Arrangement.spacedBy(14.dp)
                     ) {
-                        items(filteredDoubts, key = { it.id }) { doubt ->
+                        items(
+                            filteredDoubts,
+                            key = { doubt ->
+                                if (doubt.id > 0L) "room_${doubt.id}"
+                                else "cache_${doubt.doubtSnippet.trim().lowercase().hashCode()}_${doubt.timestamp}"
+                            }
+                        ) { doubt ->
                             val shouldExpand = targetDoubtId == doubt.id
+                            val stableKey = if (doubt.id > 0L) "doubt_${doubt.id}"
+                            else "doubt_cache_${doubt.doubtSnippet.trim().lowercase().hashCode()}_${doubt.timestamp}"
                             SwipeToDeleteContainer(
-                                itemKey = "doubt_${doubt.id}",
+                                itemKey = stableKey,
                                 cornerRadius = 20.dp,
                                 onDelete = {
                                     coroutineScope.launch(Dispatchers.IO) {
-                                        repository.deleteDoubt(doubt.id)
+                                        if (doubt.id > 0L) repository.deleteDoubt(doubt.id)
+                                        OfflineResponseCache.removeCachedByDoubtId(context, doubt.id, query = doubt.doubtSnippet)
                                     }
                                 },
                                 backgroundTestTag = "doubt_swipe_bg_${doubt.id}"
@@ -1255,12 +1486,25 @@ fun HistoryScreen(
                                     isSummarizing = doubt.id in summarizingDoubtIds,
                                     onToggleStar = { item ->
                                         coroutineScope.launch(Dispatchers.IO) {
-                                            repository.updateDoubt(item.copy(isStarred = !item.isStarred))
+                                            val updatedStar = !item.isStarred
+                                            if (item.id > 0L) repository.updateDoubt(item.copy(isStarred = updatedStar))
+                                            OfflineResponseCache.updateCachedMetadata(
+                                                context,
+                                                item.id,
+                                                isStarred = updatedStar,
+                                                query = item.doubtSnippet
+                                            )
                                         }
                                     },
                                     onAssignTag = { item, newTag ->
                                         coroutineScope.launch(Dispatchers.IO) {
-                                            repository.updateDoubt(item.copy(customTag = newTag))
+                                            if (item.id > 0L) repository.updateDoubt(item.copy(customTag = newTag))
+                                            OfflineResponseCache.updateCachedMetadata(
+                                                context,
+                                                item.id,
+                                                customTag = newTag,
+                                                query = item.doubtSnippet
+                                            )
                                         }
                                     },
                                     onGenerateSummary = { item ->
@@ -1275,7 +1519,13 @@ fun HistoryScreen(
                                                     )
                                                 }
                                                 withContext(Dispatchers.IO) {
-                                                    repository.updateDoubt(item.copy(oneSentenceSummary = summary))
+                                                    if (item.id > 0L) repository.updateDoubt(item.copy(oneSentenceSummary = summary))
+                                                    OfflineResponseCache.updateCachedMetadata(
+                                                        context,
+                                                        item.id,
+                                                        oneSentenceSummary = summary,
+                                                        query = item.doubtSnippet
+                                                    )
                                                 }
                                             } finally {
                                                 summarizingDoubtIds = summarizingDoubtIds - item.id
@@ -1284,7 +1534,8 @@ fun HistoryScreen(
                                     },
                                     onDelete = { item ->
                                         coroutineScope.launch(Dispatchers.IO) {
-                                            repository.deleteDoubt(item.id)
+                                            if (item.id > 0L) repository.deleteDoubt(item.id)
+                                            OfflineResponseCache.removeCachedByDoubtId(context, item.id, query = item.doubtSnippet)
                                         }
                                     },
                                     onLongClick = {
@@ -1316,6 +1567,7 @@ fun HistoryScreen(
                         selectedSessionIdForDetail = null
                         coroutineScope.launch(Dispatchers.IO) {
                             repository.clearAll()
+                            OfflineResponseCache.clearCache(context)
                         }
                         showClearConfirmDialog = false
                     },
@@ -1862,16 +2114,45 @@ internal fun matchesSessionQuery(
     query: String,
     nowMillis: Long = System.currentTimeMillis()
 ): Boolean {
+    return matchesSessionQueryWithDoubts(
+        session = session,
+        query = query,
+        linkedDoubts = emptyList(),
+        searchScope = ConversationSearchScope.ALL,
+        nowMillis = nowMillis
+    )
+}
+
+internal fun matchesSessionQueryWithDoubts(
+    session: ConversationSession,
+    query: String,
+    linkedDoubts: List<DoubtItem> = emptyList(),
+    searchScope: ConversationSearchScope = ConversationSearchScope.ALL,
+    nowMillis: Long = System.currentTimeMillis()
+): Boolean {
     if (query.isBlank()) return true
     val q = query.trim()
     val dateTokens = formatSearchableDateTokens(session.startTime, nowMillis)
-    return session.title.contains(q, ignoreCase = true) ||
+    val matchesSessionFields = session.title.contains(q, ignoreCase = true) ||
         session.category.contains(q, ignoreCase = true) ||
         session.customTag.contains(q, ignoreCase = true) ||
         session.transcriptPreview.contains(q, ignoreCase = true) ||
         session.transcriptJson.contains(q, ignoreCase = true) ||
         session.summary.contains(q, ignoreCase = true) ||
         dateTokens.contains(q, ignoreCase = true)
+    val matchesLinkedDoubt = linkedDoubts.any { doubt ->
+        doubt.topic.contains(q, ignoreCase = true) ||
+            doubt.subject.contains(q, ignoreCase = true) ||
+            doubt.doubtSnippet.contains(q, ignoreCase = true) ||
+            doubt.importantConcepts.contains(q, ignoreCase = true) ||
+            doubt.quickAnswer.contains(q, ignoreCase = true) ||
+            doubt.notificationSummary.contains(q, ignoreCase = true)
+    }
+    return when (searchScope) {
+        ConversationSearchScope.KEYWORDS -> matchesSessionFields
+        ConversationSearchScope.IDENTIFIED_DOUBTS -> matchesLinkedDoubt
+        ConversationSearchScope.ALL -> matchesSessionFields || matchesLinkedDoubt
+    }
 }
 
 internal fun matchesDoubtQuery(

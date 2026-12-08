@@ -2,12 +2,15 @@ package com.example.data.remote
 
 import android.content.Context
 import android.util.Log
+import com.example.data.local.OfflineResponseCache
 import com.example.data.model.ConversationSession
 import com.example.data.model.DoubtItem
 import com.example.data.repository.CloudMergeStats
 import com.example.data.repository.CloudSyncHook
 import com.example.data.repository.DoubtRepository
 import com.example.util.AppPreferencesManager
+import com.example.util.VoiceTargetSection
+import com.example.util.WakeWordDetector
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.FirebaseUser
 import kotlinx.coroutines.CancellationException
@@ -41,9 +44,15 @@ sealed interface CloudSyncUiState {
     data class Error(val message: String) : CloudSyncUiState
 }
 
+data class ProfileSaveResult(
+    val profile: FirestoreUserProfile,
+    val syncedToFirebase: Boolean,
+    val statusMessage: String
+)
+
 /**
- * Coordinates auth-gated bidirectional synchronization between local Room persistence and
- * per-user Firestore collections (`/users/{userId}/sessions` & `/users/{userId}/doubts`).
+ * Coordinates auth-gated bidirectional synchronization between local Room/preference persistence and
+ * per-user Firestore collections (`/users/{userId}`, `/users/{userId}/sessions`, `/users/{userId}/doubts`).
  */
 object CloudSyncManager {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -53,6 +62,12 @@ object CloudSyncManager {
 
     private val _activeUser = MutableStateFlow<FirebaseUser?>(null)
     val activeUser: StateFlow<FirebaseUser?> = _activeUser.asStateFlow()
+
+    private val _userProfile = MutableStateFlow<FirestoreUserProfile?>(null)
+    val userProfile: StateFlow<FirestoreUserProfile?> = _userProfile.asStateFlow()
+
+    private val _profileSyncStatus = MutableStateFlow<String?>(null)
+    val profileSyncStatus: StateFlow<String?> = _profileSyncStatus.asStateFlow()
 
     @Volatile
     private var attachedRepository: DoubtRepository? = null
@@ -158,7 +173,9 @@ object CloudSyncManager {
     }
 
     private fun shouldAutoSyncNow(): Boolean {
-        return !AppPreferencesManager.offlineMode.value && AppPreferencesManager.autoCloudSyncEnabled.value
+        val ctx = appContext
+        val online = ctx == null || OfflineResponseCache.isNetworkAvailable(ctx)
+        return online && !AppPreferencesManager.offlineMode.value && AppPreferencesManager.autoCloudSyncEnabled.value
     }
 
     /**
@@ -180,12 +197,15 @@ object CloudSyncManager {
                 activeUserId = null
                 knownRemoteSessionIds.clear()
                 knownRemoteDoubtIds.clear()
+                _userProfile.value = null
+                _profileSyncStatus.value = null
                 _syncState.value = CloudSyncUiState.SignedOut
             }
             return
         }
 
-        if (offlineMode || !autoSyncEnabled) {
+        val networkAvailable = OfflineResponseCache.isNetworkAvailable(context)
+        if (offlineMode || !autoSyncEnabled || !networkAvailable) {
             scope.launch {
                 stopActiveListeners()
                 activeUserId = user.uid
@@ -299,6 +319,101 @@ object CloudSyncManager {
                     }
                 }
             }
+
+            // Step 4: Continuous real-time Firestore snapshot listener for UserProfile (/users/{uid})
+            launch {
+                try {
+                    remote.observeUserProfile(uid).collectLatest { remoteProfile ->
+                        if (activeUserId != uid || auth?.currentUser?.uid != uid) return@collectLatest
+                        if (remoteProfile != null) {
+                            _userProfile.value = remoteProfile
+                            val adopted = AppPreferencesManager.applyRemoteUserProfile(
+                                context = context,
+                                wakeNickname = remoteProfile.wakeNickname,
+                                preferredVoiceSectionName = remoteProfile.preferredVoiceSection,
+                                wakeWordEnabled = remoteProfile.wakeWordEnabled,
+                                lockScreenAccessEnabled = remoteProfile.lockScreenAccessEnabled,
+                                remoteUpdatedAtMillis = remoteProfile.updatedAtMillis
+                            )
+                            if (adopted) {
+                                _profileSyncStatus.value =
+                                    "Profile synced: nickname \"${remoteProfile.wakeNickname}\" loaded from Firebase"
+                            }
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (activeUserId == uid && auth?.currentUser?.uid == uid) {
+                        handleFirestoreError(e, OperationType.GET, "users/$uid", auth)
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Validates and persists the user's assistant nickname + profile locally and (when signed in
+     * and online) to Firebase Firestore `/users/{uid}`.
+     */
+    suspend fun saveUserProfileNickname(
+        context: Context,
+        rawNickname: String,
+        preferredSection: VoiceTargetSection = AppPreferencesManager.preferredVoiceSection.value,
+        wakeWordEnabled: Boolean = AppPreferencesManager.wakeWordEnabled.value,
+        lockScreenAccessEnabled: Boolean = AppPreferencesManager.lockScreenAccessEnabled.value
+    ): Result<ProfileSaveResult> {
+        val appCtx = context.applicationContext
+        AppPreferencesManager.ensureInitialized(appCtx)
+        val cleanNickname = WakeWordDetector.sanitizeNickname(rawNickname)
+        if (cleanNickname.length < 2) {
+            val msg = "Please enter at least 2 letters or numbers for your nickname."
+            _profileSyncStatus.value = msg
+            return Result.failure(IllegalArgumentException(msg))
+        }
+
+        val now = System.currentTimeMillis()
+        val savedNick = AppPreferencesManager.setWakeNickname(appCtx, cleanNickname, now)
+
+        val auth = resolveFirebaseAuthOrNull()
+        val user = auth?.currentUser ?: _activeUser.value
+        val draftProfile = FirestoreUserProfile(
+            id = user?.uid.orEmpty(),
+            userId = user?.uid.orEmpty(),
+            displayName = user?.displayName.orEmpty(),
+            email = user?.email.orEmpty(),
+            wakeNickname = savedNick,
+            preferredVoiceSection = preferredSection.name,
+            wakeWordEnabled = wakeWordEnabled,
+            lockScreenAccessEnabled = lockScreenAccessEnabled,
+            updatedAtMillis = now
+        )
+
+        if (user == null) {
+            val msg = "Saved \"$savedNick\" locally — sign in with Google to persist to your Firebase profile."
+            _profileSyncStatus.value = msg
+            return Result.success(ProfileSaveResult(draftProfile, syncedToFirebase = false, statusMessage = msg))
+        }
+
+        if (AppPreferencesManager.offlineMode.value || !OfflineResponseCache.isNetworkAvailable(appCtx)) {
+            val msg = "Saved \"$savedNick\" locally (offline) — will sync to Firebase when online."
+            _profileSyncStatus.value = msg
+            return Result.success(ProfileSaveResult(draftProfile, syncedToFirebase = false, statusMessage = msg))
+        }
+
+        val remote = ensureSyncRepository(appCtx)
+            ?: return Result.failure(IllegalStateException("Firebase Firestore is unavailable on this device."))
+
+        return withContext(Dispatchers.IO) {
+            remote.upsertUserProfile(user.uid, draftProfile).map { persisted ->
+                _userProfile.value = persisted
+                val msg = "Saved \"$savedNick\" to your Firebase profile."
+                _profileSyncStatus.value = msg
+                ProfileSaveResult(persisted, syncedToFirebase = true, statusMessage = msg)
+            }.onFailure { err ->
+                val msg = "Saved locally, but Firebase profile sync failed: ${err.localizedMessage ?: "Permission or network error"}"
+                _profileSyncStatus.value = msg
+            }
         }
     }
 
@@ -315,6 +430,10 @@ object CloudSyncManager {
             ?: return Result.failure(IllegalStateException("Sign in with Google first to sync across devices."))
         if (AppPreferencesManager.offlineMode.value) {
             return Result.failure(IllegalStateException("Offline Mode is enabled. Disable Offline Mode to sync."))
+        }
+        if (!OfflineResponseCache.isNetworkAvailable(appCtx)) {
+            _syncState.value = CloudSyncUiState.OfflinePaused(user.email)
+            return Result.failure(IllegalStateException("No internet connection. Your history remains available from the offline cache."))
         }
         val repo = attachedRepository
             ?: return Result.failure(IllegalStateException("Local database repository is not attached."))
@@ -333,6 +452,50 @@ object CloudSyncManager {
         }
     }
 
+    private suspend fun reconcileUserProfile(
+        context: Context,
+        remote: CloudSyncRepository,
+        user: FirebaseUser
+    ) {
+        val uid = user.uid
+        val remoteProfile = remote.getUserProfile(uid).getOrNull()
+        val localUpdated = AppPreferencesManager.wakeNicknameUpdatedAtMillis.value
+
+        if (remoteProfile != null && (localUpdated == 0L || remoteProfile.updatedAtMillis > localUpdated)) {
+            _userProfile.value = remoteProfile
+            AppPreferencesManager.applyRemoteUserProfile(
+                context = context,
+                wakeNickname = remoteProfile.wakeNickname,
+                preferredVoiceSectionName = remoteProfile.preferredVoiceSection,
+                wakeWordEnabled = remoteProfile.wakeWordEnabled,
+                lockScreenAccessEnabled = remoteProfile.lockScreenAccessEnabled,
+                remoteUpdatedAtMillis = remoteProfile.updatedAtMillis
+            )
+            _profileSyncStatus.value = "Loaded nickname \"${remoteProfile.wakeNickname}\" from Firebase profile."
+        } else if (remoteProfile != null && remoteProfile.updatedAtMillis == localUpdated) {
+            _userProfile.value = remoteProfile
+            _profileSyncStatus.value = "Profile synced (${remoteProfile.wakeNickname})."
+        } else {
+            val effectiveUpdatedAt = localUpdated.coerceAtLeast(System.currentTimeMillis())
+            val localProfile = FirestoreUserProfile(
+                id = uid,
+                userId = uid,
+                displayName = user.displayName.orEmpty(),
+                email = user.email.orEmpty(),
+                wakeNickname = AppPreferencesManager.wakeNickname.value,
+                preferredVoiceSection = AppPreferencesManager.preferredVoiceSection.value.name,
+                wakeWordEnabled = AppPreferencesManager.wakeWordEnabled.value,
+                lockScreenAccessEnabled = AppPreferencesManager.lockScreenAccessEnabled.value,
+                updatedAtMillis = effectiveUpdatedAt
+            )
+            val saved = remote.upsertUserProfile(uid, localProfile).getOrNull()
+            if (saved != null) {
+                _userProfile.value = saved
+                _profileSyncStatus.value = "Profile synced to Firebase (${saved.wakeNickname})."
+            }
+        }
+    }
+
     private suspend fun reconcileBidirectional(
         context: Context,
         repo: DoubtRepository,
@@ -340,6 +503,8 @@ object CloudSyncManager {
         user: FirebaseUser
     ): CloudMergeStats {
         val uid = user.uid
+        reconcileUserProfile(context, remote, user)
+
         val remoteResult = remote.fetchRawBackups(uid).getOrThrow()
         val (remoteSessionBackups, remoteDoubtBackups) = remoteResult
 
@@ -465,6 +630,8 @@ object CloudSyncManager {
             stopActiveListeners()
         }
         _activeUser.value = null
+        _userProfile.value = null
+        _profileSyncStatus.value = null
         _syncState.value = CloudSyncUiState.SignedOut
     }
 }

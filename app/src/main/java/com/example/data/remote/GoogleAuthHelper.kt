@@ -1,12 +1,16 @@
 package com.example.data.remote
 
+import android.app.Activity
 import android.content.Context
+import android.content.ContextWrapper
 import android.util.Log
 import androidx.credentials.ClearCredentialStateRequest
+import androidx.credentials.Credential
 import androidx.credentials.CredentialManager
 import androidx.credentials.CustomCredential
 import androidx.credentials.GetCredentialRequest
 import androidx.credentials.exceptions.GetCredentialCancellationException
+import androidx.credentials.exceptions.GetCredentialException
 import androidx.credentials.exceptions.NoCredentialException
 import com.example.R
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption
@@ -31,10 +35,17 @@ sealed interface GoogleSignInOutcome {
 
 object GoogleAuthHelper {
 
+    private tailrec fun Context.findActivity(): Activity? = when (this) {
+        is Activity -> this
+        is ContextWrapper -> baseContext.findActivity()
+        else -> null
+    }
+
     fun currentUserOrNull(): FirebaseUser? =
         runCatching { FirebaseAuth.getInstance().currentUser }.getOrNull()
 
     fun authStateFlow(auth: FirebaseAuth = FirebaseAuth.getInstance()): Flow<FirebaseUser?> = callbackFlow {
+        trySend(auth.currentUser)
         val listener = FirebaseAuth.AuthStateListener { firebaseAuth ->
             trySend(firebaseAuth.currentUser)
         }
@@ -51,14 +62,15 @@ object GoogleAuthHelper {
         auth: FirebaseAuth = FirebaseAuth.getInstance()
     ): GoogleSignInOutcome? {
         auth.currentUser?.let { return GoogleSignInOutcome.Success(it) }
-        val credentialManager = runCatching { CredentialManager.create(activityContext) }.getOrNull()
+        val resolvedContext = activityContext.findActivity() ?: activityContext
+        val credentialManager = runCatching { CredentialManager.create(resolvedContext) }.getOrNull()
             ?: return null
-        val serverClientId = runCatching { activityContext.getString(R.string.default_web_client_id) }
+        val serverClientId = runCatching { resolvedContext.getString(R.string.default_web_client_id) }
             .getOrNull()
             ?.takeIf { it.isNotBlank() }
             ?: return null
 
-        val attempt = trySilentOrAuthorizedGoogleId(credentialManager, activityContext, serverClientId)
+        val attempt = trySilentOrAuthorizedGoogleId(credentialManager, resolvedContext, serverClientId)
             ?: return null
         return finishFirebaseCredentialSignIn(attempt, auth)
     }
@@ -70,9 +82,15 @@ object GoogleAuthHelper {
         activityContext: Context,
         auth: FirebaseAuth = FirebaseAuth.getInstance()
     ): GoogleSignInOutcome {
-        val credentialManager = CredentialManager.create(activityContext)
-        val serverClientId = activityContext.getString(R.string.default_web_client_id)
-        val attempt = tryExplicitSignInWithGoogle(credentialManager, activityContext, serverClientId)
+        val resolvedContext = activityContext.findActivity() ?: activityContext
+        val credentialManager = runCatching { CredentialManager.create(resolvedContext) }.getOrElse { err ->
+            return GoogleSignInOutcome.Error(err.localizedMessage ?: "Credential Manager unavailable on this device.")
+        }
+        val serverClientId = runCatching { resolvedContext.getString(R.string.default_web_client_id) }
+            .getOrNull()
+            ?.takeIf { it.isNotBlank() }
+            ?: return GoogleSignInOutcome.Error("Google Sign-In configuration missing (default_web_client_id).")
+        val attempt = tryExplicitSignInWithGoogle(credentialManager, resolvedContext, serverClientId)
         return finishFirebaseCredentialSignIn(attempt, auth)
     }
 
@@ -80,12 +98,18 @@ object GoogleAuthHelper {
         activityContext: Context,
         auth: FirebaseAuth = FirebaseAuth.getInstance()
     ): GoogleSignInOutcome {
-        val credentialManager = CredentialManager.create(activityContext)
-        val serverClientId = activityContext.getString(R.string.default_web_client_id)
+        val resolvedContext = activityContext.findActivity() ?: activityContext
+        val credentialManager = runCatching { CredentialManager.create(resolvedContext) }.getOrElse { err ->
+            return GoogleSignInOutcome.Error(err.localizedMessage ?: "Credential Manager unavailable on this device.")
+        }
+        val serverClientId = runCatching { resolvedContext.getString(R.string.default_web_client_id) }
+            .getOrNull()
+            ?.takeIf { it.isNotBlank() }
+            ?: return GoogleSignInOutcome.Error("Google Sign-In configuration missing (default_web_client_id).")
 
         // Single-option requests: check authorized Google accounts first, then explicit Google Sign-In picker
-        val idTokenResult = trySilentOrAuthorizedGoogleId(credentialManager, activityContext, serverClientId)
-            ?: tryExplicitSignInWithGoogle(credentialManager, activityContext, serverClientId)
+        val idTokenResult = trySilentOrAuthorizedGoogleId(credentialManager, resolvedContext, serverClientId)
+            ?: tryExplicitSignInWithGoogle(credentialManager, resolvedContext, serverClientId)
 
         return finishFirebaseCredentialSignIn(idTokenResult, auth)
     }
@@ -98,7 +122,7 @@ object GoogleAuthHelper {
         runCatching { onBeforeFirebaseSignOut() }
         runCatching { auth.signOut() }
         runCatching {
-            CredentialManager.create(context).clearCredentialState(ClearCredentialStateRequest())
+            CredentialManager.create(context.applicationContext).clearCredentialState(ClearCredentialStateRequest())
         }
     }
 
@@ -120,6 +144,7 @@ object GoogleAuthHelper {
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
+                    Log.e("GoogleAuthHelper", "Firebase credential sign-in failed", e)
                     GoogleSignInOutcome.Error(e.localizedMessage ?: "Firebase authentication failed.")
                 }
             }
@@ -153,11 +178,12 @@ object GoogleAuthHelper {
         } catch (_: NoCredentialException) {
             null
         } catch (e: GetCredentialCancellationException) {
-            Log.w("GoogleAuthHelper", "Authorized Google ID flow cancelled or dismissed", e)
+            Log.w("GoogleAuthHelper", "Authorized Google ID flow cancelled or dismissed: ${e.message}", e)
             TokenAttempt.Cancelled
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.w("GoogleAuthHelper", "Silent Google ID lookup skipped: ${e.message}")
             null
         }
     }
@@ -175,16 +201,23 @@ object GoogleAuthHelper {
             val response = credentialManager.getCredential(activityContext, request)
             extractGoogleToken(response.credential)
         } catch (e: GetCredentialCancellationException) {
-            Log.w("GoogleAuthHelper", "Google Sign-In sheet cancelled by user or play services config", e)
+            Log.w("GoogleAuthHelper", "Google Sign-In sheet cancelled or dismissed: ${e.message}", e)
             TokenAttempt.Cancelled
+        } catch (e: NoCredentialException) {
+            Log.w("GoogleAuthHelper", "No Google credentials available on device", e)
+            TokenAttempt.Error("No Google account found on this device. Add a Google account in device Settings and try again.")
+        } catch (e: GetCredentialException) {
+            Log.e("GoogleAuthHelper", "Credential Manager error during Google Sign-In", e)
+            TokenAttempt.Error(e.localizedMessage ?: "Google Sign-In unavailable on this device.")
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            Log.e("GoogleAuthHelper", "Unexpected error during Google Sign-In", e)
             TokenAttempt.Error(e.localizedMessage ?: "Google Sign-In unavailable on this device.")
         }
     }
 
-    private fun extractGoogleToken(credential: androidx.credentials.Credential): TokenAttempt {
+    private fun extractGoogleToken(credential: Credential): TokenAttempt {
         return if (credential is CustomCredential &&
             credential.type == GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
         ) {
@@ -195,3 +228,4 @@ object GoogleAuthHelper {
         }
     }
 }
+

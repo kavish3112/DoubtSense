@@ -1639,6 +1639,9 @@ class ExampleUnitTest {
       ListeningStateManager.liveChatTurns.value.last().highlightState
     )
     assertEquals(88L, ListeningStateManager.latestDetectedDoubt.value?.id)
+    assertEquals(1, ListeningStateManager.threadDoubts.value.size)
+    assertTrue(ListeningStateManager.threadDoubts.value.first().flaggedSegments.isNotEmpty())
+    assertEquals(3, ListeningStateManager.threadDoubts.value.first().clarificationQuestions.size)
     val snapshot = ListeningStateManager.getLiveSessionAnalysisSnapshot()
     assertNotNull(snapshot)
     assertEquals("Thermodynamics Synced Session", snapshot!!.title)
@@ -1646,8 +1649,579 @@ class ExampleUnitTest {
 
     ListeningStateManager.clearTranscript()
   }
+
+  @Test
+  fun doubtSegmentHighlighter_extractsAndHighlightsOnlyFlaggedDoubtClauses() {
+    val input = "Speaker: Today we covered mitochondria, but I don't understand how ATP synthase creates ATP."
+    val segments = com.example.util.DoubtSegmentHighlighter.extractFlaggedSegments(
+      inputText = input,
+      aiSegments = emptyList(),
+      doubtSnippet = input,
+      keyConcepts = "ATP Synthase, Mitochondria"
+    )
+    assertTrue("Expected non-empty flagged segments", segments.isNotEmpty())
+    assertTrue(
+      "Expected doubt clause to be flagged, got $segments",
+      segments.any { it.contains("ATP synthase", ignoreCase = true) }
+    )
+    assertFalse(
+      "Expected casual prefix not to be flagged, got $segments",
+      segments.any { it.contains("Today we covered", ignoreCase = true) }
+    )
+
+    val ranges = com.example.util.DoubtSegmentHighlighter.findHighlightRanges(input, segments)
+    assertTrue(ranges.isNotEmpty())
+    assertTrue("Highlight should start after the non-doubt clause", ranges.first().first > 20)
+
+    val annotated = com.example.util.DoubtSegmentHighlighter.buildHighlightedDoubtAnnotatedString(
+      text = input,
+      flaggedSegments = segments,
+      highlightBackground = androidx.compose.ui.graphics.Color.Yellow,
+      highlightForeground = androidx.compose.ui.graphics.Color.Black
+    )
+    assertTrue(annotated.spanStyles.isNotEmpty())
+  }
+
+  @Test
+  fun contextAnalysisService_buildThreeClarificationQuestions_alwaysProducesThreeDistinctQuestions() {
+    val partial = com.example.ai.ContextAnalysisService.buildThreeClarificationQuestions(
+      topic = "ATP Synthase",
+      subject = "Biology",
+      query = "How does the proton gradient power ATP synthase?",
+      intent = "Understand chemiosmotic phosphorylation",
+      importantConcepts = listOf("ATP Synthase", "Proton Gradient", "F0F1 Rotor"),
+      aiQuestions = listOf("Does the proton gradient require oxygen directly"),
+      isAmbiguous = true
+    )
+    assertEquals(3, partial.size)
+    assertEquals(3, partial.map { it.lowercase() }.distinct().size)
+    assertTrue(partial.all { it.isNotBlank() && it.endsWith("?") })
+    assertEquals("Does the proton gradient require oxygen directly?", partial.first())
+
+    val fallback = com.example.ai.ContextAnalysisService().fallbackContextAnalysis(
+      segment = "Today we discussed thermodynamics, wait why does warm air actually rise?",
+      surroundingContext = emptyList(),
+      factCheckingMode = false
+    )
+    assertTrue(fallback.isDoubt)
+    assertTrue(fallback.flaggedSegments.isNotEmpty())
+    assertTrue(fallback.flaggedSegments.any { it.contains("warm air", ignoreCase = true) })
+    assertEquals(3, fallback.clarificationQuestions.size)
+    assertTrue(fallback.clarificationQuestions.all { it.endsWith("?") })
+  }
+
+  @Test
+  fun conversationSummaryFormatter_buildsCopyableCleanTextAndMarkdownWithStatementsAndDoubts() {
+    val turns = listOf(
+      com.example.service.LiveChatTurn(
+        id = 1L,
+        text = "Speaker: Random Forest builds an ensemble of decision trees.",
+        highlightState = com.example.service.ChatTurnHighlightState.NEUTRAL
+      ),
+      com.example.service.LiveChatTurn(
+        id = 2L,
+        text = "Student: We read chapter 3, but how do they actually vote together?",
+        highlightState = com.example.service.ChatTurnHighlightState.DOUBT_CONFIRMED,
+        doubtId = 10L,
+        doubtTopic = "Random Forest Voting",
+        subject = "Machine Learning",
+        flaggedSegments = listOf("how do they actually vote together?")
+      )
+    )
+    val doubt = DoubtItem(
+      id = 10L,
+      doubtSnippet = "how do they actually vote together?",
+      subject = "Machine Learning",
+      topic = "Random Forest Voting",
+      intent = "Understand ensemble voting",
+      quickAnswer = "Each tree predicts independently and majority vote determines the class.",
+      detailedAnswer = "Bagging trains decorrelated trees and aggregates votes.",
+      notificationSummary = "Trees vote independently.",
+      confidenceScore = 0.91f
+    )
+    val entries = listOf(
+      com.example.service.ThreadDoubtEntry(
+        indexInThread = 1,
+        doubt = doubt,
+        turnId = 2L,
+        flaggedSegments = listOf("how do they actually vote together?"),
+        clarificationQuestions = listOf(
+          "How does bootstrap sampling keep trees decorrelated?",
+          "What happens when tree votes tie?",
+          "How does regression averaging differ from classification voting?"
+        )
+      )
+    )
+
+    val cleanText = com.example.util.ConversationSummaryFormatter.buildCopyableSummary(
+      turns = turns,
+      threadDoubts = entries,
+      style = com.example.util.ConversationSummaryStyle.CLEAN_TEXT
+    )
+    assertTrue(cleanText.contains("USER STATEMENTS:"))
+    assertTrue(cleanText.contains("Random Forest builds an ensemble of decision trees."))
+    assertTrue(cleanText.contains("[Doubt Flagged]"))
+    assertTrue(cleanText.contains("AI-IDENTIFIED DOUBTS:"))
+    assertTrue(cleanText.contains("Random Forest Voting"))
+    assertTrue(cleanText.contains("Each tree predicts independently"))
+    assertTrue(cleanText.contains("What happens when tree votes tie?"))
+
+    val markdown = com.example.util.ConversationSummaryFormatter.buildCopyableSummary(
+      turns = turns,
+      threadDoubts = entries,
+      style = com.example.util.ConversationSummaryStyle.MARKDOWN
+    )
+    assertTrue(markdown.contains("# DoubtSense Conversation Summary"))
+    assertTrue(markdown.contains("## User Statements"))
+    assertTrue(markdown.contains("## AI-Identified Doubts"))
+    assertTrue(markdown.contains("**(Doubt Flagged)**"))
+  }
+
+  @Test
+  fun wakeWordDetector_matchesCustomNicknameAndExtractsInlineCommand() {
+    val bare = com.example.util.WakeWordDetector.detectWakeNickname("Nova", "Nova")
+    assertTrue(bare.matched)
+    assertEquals("Nova", bare.nicknameUsed)
+    assertEquals("", bare.inlineCommand)
+
+    val greetingAndQuery = com.example.util.WakeWordDetector.detectWakeNickname(
+      "Hey Nova, why does warm air rise?",
+      "Nova"
+    )
+    assertTrue(greetingAndQuery.matched)
+    assertEquals("Nova", greetingAndQuery.nicknameUsed)
+    assertEquals("why does warm air rise?", greetingAndQuery.inlineCommand)
+
+    val fillerAndSwappedGreeting = com.example.util.WakeWordDetector.detectWakeNickname(
+      "Um ok DoubtSense what is entropy",
+      "Hey DoubtSense"
+    )
+    assertTrue(fillerAndSwappedGreeting.matched)
+    assertEquals("Hey DoubtSense", fillerAndSwappedGreeting.nicknameUsed)
+    assertEquals("what is entropy", fillerAndSwappedGreeting.inlineCommand)
+
+    val unrelated = com.example.util.WakeWordDetector.detectWakeNickname(
+      "I am studying biology tonight",
+      "Nova"
+    )
+    assertFalse(unrelated.matched)
+  }
+
+  @Test
+  fun matchesSessionQueryWithDoubts_filtersByKeywordOrIdentifiedDoubt() {
+    val now = 1_760_000_000_000L
+    val session = com.example.data.model.ConversationSession(
+      id = 42L,
+      startTime = now,
+      endTime = now + 60_000L,
+      title = "Afternoon Study Session",
+      category = "Science",
+      transcriptPreview = "Discussed chapter four notes"
+    )
+    val linkedDoubt = DoubtItem(
+      id = 99L,
+      sessionId = 42L,
+      subject = "Physics",
+      topic = "Thermodynamics: Convection",
+      doubtSnippet = "Why does warm air rise above cooler air?",
+      importantConcepts = "Buoyancy, Thermal Expansion",
+      quickAnswer = "Warm air expands and becomes less dense.",
+      detailedAnswer = "Detailed explanation",
+      notificationSummary = "Convection lifts warm air"
+    )
+
+    assertTrue(
+      com.example.ui.screens.matchesSessionQueryWithDoubts(
+        session = session,
+        query = "Thermodynamics",
+        linkedDoubts = listOf(linkedDoubt),
+        searchScope = com.example.ui.screens.ConversationSearchScope.ALL,
+        nowMillis = now
+      )
+    )
+    assertTrue(
+      com.example.ui.screens.matchesSessionQueryWithDoubts(
+        session = session,
+        query = "Buoyancy",
+        linkedDoubts = listOf(linkedDoubt),
+        searchScope = com.example.ui.screens.ConversationSearchScope.IDENTIFIED_DOUBTS,
+        nowMillis = now
+      )
+    )
+    assertFalse(
+      com.example.ui.screens.matchesSessionQueryWithDoubts(
+        session = session,
+        query = "Buoyancy",
+        linkedDoubts = listOf(linkedDoubt),
+        searchScope = com.example.ui.screens.ConversationSearchScope.KEYWORDS,
+        nowMillis = now
+      )
+    )
+    assertTrue(
+      com.example.ui.screens.matchesSessionQueryWithDoubts(
+        session = session,
+        query = "chapter four",
+        linkedDoubts = listOf(linkedDoubt),
+        searchScope = com.example.ui.screens.ConversationSearchScope.KEYWORDS,
+        nowMillis = now
+      )
+    )
+  }
+
+  @Test
+  fun wakeSoundEffectPlayer_synthesizesSubtleDistinctWaveformsWithSmoothEnvelopes() {
+    val startPcm = com.example.audio.WakeSoundEffectPlayer.buildCuePcm(com.example.audio.WakeSoundCue.START_LISTENING)
+    val stopPcm = com.example.audio.WakeSoundEffectPlayer.buildCuePcm(com.example.audio.WakeSoundCue.STOP_LISTENING)
+    val wakePcm = com.example.audio.WakeSoundEffectPlayer.buildCuePcm(com.example.audio.WakeSoundCue.WAKE_ACTIVATED)
+
+    assertTrue(startPcm.isNotEmpty())
+    assertTrue(stopPcm.isNotEmpty())
+    assertTrue(wakePcm.isNotEmpty())
+    assertFalse("Start and stop chimes should have distinct waveforms", startPcm.contentEquals(stopPcm))
+
+    val maxAllowedPeak = (Short.MAX_VALUE * 0.25).toInt()
+    listOf(startPcm, stopPcm, wakePcm).forEach { pcm ->
+      assertTrue("Start envelope should begin silently", kotlin.math.abs(pcm.first().toInt()) <= 50)
+      assertTrue("End envelope should fade out smoothly", kotlin.math.abs(pcm.last().toInt()) <= 50)
+      val peak = pcm.maxOf { kotlin.math.abs(it.toInt()) }
+      assertTrue("Chime peak ($peak) should stay subtle (<= $maxAllowedPeak)", peak in 100..maxAllowedPeak)
+    }
+  }
+
+  @Test
+  fun wakeWordDetector_compoundSplitJoinFuzzyAndMultiCandidateMatchingWorks() {
+    val compoundSplit = com.example.util.WakeWordDetector.detectWakeNickname(
+      transcript = "Hey doubt sense, what is entropy?",
+      configuredNickname = "Hey DoubtSense"
+    )
+    assertTrue(compoundSplit.matched)
+    assertEquals("what is entropy?", compoundSplit.inlineCommand)
+
+    val compoundJoined = com.example.util.WakeWordDetector.detectWakeNickname(
+      transcript = "studybuddy explain mitosis",
+      configuredNickname = "Study Buddy"
+    )
+    assertTrue(compoundJoined.matched)
+    assertEquals("explain mitosis", compoundJoined.inlineCommand)
+
+    val fuzzyGreeting = com.example.util.WakeWordDetector.detectWakeNickname(
+      transcript = "Hey Jarvas, why is the sky blue?",
+      configuredNickname = "Jarvis"
+    )
+    assertTrue(fuzzyGreeting.matched)
+    assertEquals("why is the sky blue?", fuzzyGreeting.inlineCommand)
+
+    val multiCandidate = com.example.util.WakeWordDetector.detectInCandidates(
+      candidates = listOf("hi service", "hey jarvis explain osmosis", "hey nervous"),
+      configuredNickname = "Jarvis"
+    )
+    assertNotNull(multiCandidate)
+    assertTrue(multiCandidate!!.matched)
+    assertEquals("explain osmosis", multiCandidate.inlineCommand)
+  }
+
+  @Test
+  fun voiceCommandProcessor_parsesSectionSwitchingStopAndInlineSectionDirectives() {
+    assertEquals(
+      com.example.util.VoiceCommand.OPEN_ANSWERS,
+      com.example.util.VoiceCommandProcessor.parseCommand("Please open answers")
+    )
+    assertEquals(
+      com.example.util.VoiceCommand.OPEN_LIVE_SENSE,
+      com.example.util.VoiceCommandProcessor.parseCommand("switch to live sense")
+    )
+    assertEquals(
+      com.example.util.VoiceCommand.OPEN_HISTORY,
+      com.example.util.VoiceCommandProcessor.parseCommand("open history")
+    )
+    assertEquals(
+      com.example.util.VoiceCommand.OPEN_SETTINGS,
+      com.example.util.VoiceCommandProcessor.parseCommand("open settings")
+    )
+    assertEquals(
+      com.example.util.VoiceCommand.STOP_LISTENING,
+      com.example.util.VoiceCommandProcessor.parseCommand("turn off mic")
+    )
+
+    val inAnswers = com.example.util.VoiceCommandProcessor.parseSectionQueryDirective(
+      "in answers what is entropy"
+    )
+    assertNotNull(inAnswers)
+    assertEquals(com.example.util.VoiceTargetSection.ANSWERS, inAnswers!!.section)
+    assertEquals("what is entropy", inAnswers.query)
+
+    val openAnswersAndAsk = com.example.util.VoiceCommandProcessor.parseSectionQueryDirective(
+      "open answers and ask why does warm air rise"
+    )
+    assertNotNull(openAnswersAndAsk)
+    assertEquals(com.example.util.VoiceTargetSection.ANSWERS, openAnswersAndAsk!!.section)
+    assertEquals("why does warm air rise", openAnswersAndAsk.query)
+
+    val inLiveSense = com.example.util.VoiceCommandProcessor.parseSectionQueryDirective(
+      "in live sense check this doubt"
+    )
+    assertNotNull(inLiveSense)
+    assertEquals(com.example.util.VoiceTargetSection.LIVE_SENSE, inLiveSense!!.section)
+    assertEquals("check this doubt", inLiveSense.query)
+
+    assertNull(
+      com.example.util.VoiceCommandProcessor.parseSectionQueryDirective("what is photosynthesis")
+    )
+  }
+
+  @Test
+  fun wakeWordDetector_respectsSensitivityLevels() {
+    // LOW_POWER: accepts exact greeting + nickname, rejects fuzzy/compound/leading filler
+    val lowExact = com.example.util.WakeWordDetector.detectWakeNickname(
+      transcript = "Hey Nova, what is entropy?",
+      configuredNickname = "Nova",
+      sensitivity = com.example.util.WakeSensitivityLevel.LOW_POWER
+    )
+    assertTrue(lowExact.matched)
+    assertEquals("what is entropy?", lowExact.inlineCommand)
+
+    val lowFiller = com.example.util.WakeWordDetector.detectWakeNickname(
+      transcript = "Um Nova, what is entropy?",
+      configuredNickname = "Nova",
+      sensitivity = com.example.util.WakeSensitivityLevel.LOW_POWER
+    )
+    assertFalse("LOW_POWER should reject leading filler utterances", lowFiller.matched)
+
+    val lowFuzzy = com.example.util.WakeWordDetector.detectWakeNickname(
+      transcript = "Hey Jarvas, why is the sky blue?",
+      configuredNickname = "Jarvis",
+      sensitivity = com.example.util.WakeSensitivityLevel.LOW_POWER
+    )
+    assertFalse("LOW_POWER should reject fuzzy 1-edit phonetic matches", lowFuzzy.matched)
+
+    val lowCompound = com.example.util.WakeWordDetector.detectWakeNickname(
+      transcript = "Hey doubt sense, what is entropy?",
+      configuredNickname = "Hey DoubtSense",
+      sensitivity = com.example.util.WakeSensitivityLevel.LOW_POWER
+    )
+    assertFalse("LOW_POWER should reject split compound collapse guessing", lowCompound.matched)
+
+    // BALANCED: accepts compound collapse, rejects fuzzy 1-edit guesses
+    val balancedCompound = com.example.util.WakeWordDetector.detectWakeNickname(
+      transcript = "Hey doubt sense, what is entropy?",
+      configuredNickname = "Hey DoubtSense",
+      sensitivity = com.example.util.WakeSensitivityLevel.BALANCED
+    )
+    assertTrue(balancedCompound.matched)
+
+    val balancedFuzzy = com.example.util.WakeWordDetector.detectWakeNickname(
+      transcript = "Hey Jarvas, why is the sky blue?",
+      configuredNickname = "Jarvis",
+      sensitivity = com.example.util.WakeSensitivityLevel.BALANCED
+    )
+    assertFalse("BALANCED should not trigger on 1-edit fuzzy guesswork", balancedFuzzy.matched)
+
+    // HIGH: accepts fuzzy 1-edit greeting matches and leading fillers
+    val highFuzzy = com.example.util.WakeWordDetector.detectWakeNickname(
+      transcript = "Hey Jarvas, why is the sky blue?",
+      configuredNickname = "Jarvis",
+      sensitivity = com.example.util.WakeSensitivityLevel.HIGH
+    )
+    assertTrue(highFuzzy.matched)
+    assertEquals("why is the sky blue?", highFuzzy.inlineCommand)
+  }
+
+  @Test
+  fun batteryMonitor_computeIdleWakePolicy_adaptsSensitivityAndDutyCycleWhenIdle() {
+    val healthyBattery = com.example.util.DeviceBatteryStatus(
+      levelPercent = 82,
+      isPowerSaveMode = false,
+      isLowBattery = false
+    )
+
+    // 1. Power Saver enabled while device active: caps HIGH -> BALANCED, preserves fast partial scanning
+    val activePowerSaver = com.example.util.BatteryMonitor.computeIdleWakePolicy(
+      powerSaverEnabled = true,
+      batterySaverMode = false,
+      lowPowerMode = false,
+      configuredSensitivity = com.example.util.WakeSensitivityLevel.HIGH,
+      idleState = com.example.util.DeviceIdleState(),
+      batteryStatus = healthyBattery
+    )
+    assertEquals(com.example.util.WakeSensitivityLevel.BALANCED, activePowerSaver.effectiveSensitivity)
+    assertTrue(activePowerSaver.scanPartialResults)
+    assertTrue(activePowerSaver.holdContinuousWakeLock)
+    assertEquals("Active", activePowerSaver.idleReason)
+
+    // 2. Power Saver enabled + device idle (screen off): steps down to LOW_POWER, disables partial scan & wake lock
+    val screenOffIdle = com.example.util.BatteryMonitor.computeIdleWakePolicy(
+      powerSaverEnabled = true,
+      batterySaverMode = false,
+      lowPowerMode = false,
+      configuredSensitivity = com.example.util.WakeSensitivityLevel.HIGH,
+      idleState = com.example.util.DeviceIdleState(isScreenOff = true),
+      batteryStatus = healthyBattery
+    )
+    assertEquals(com.example.util.WakeSensitivityLevel.LOW_POWER, screenOffIdle.effectiveSensitivity)
+    assertTrue(screenOffIdle.isPowerSaverThrottled)
+    assertFalse(screenOffIdle.scanPartialResults)
+    assertFalse(screenOffIdle.holdContinuousWakeLock)
+    assertTrue(screenOffIdle.restartCooldownMs >= 2500L)
+    assertTrue(screenOffIdle.minSilenceCompleteMs >= 2000L)
+    assertEquals("Screen Off", screenOffIdle.idleReason)
+
+    // 3. Power Saver enabled + speech inactivity timeout: triggers LOW_POWER sensitivity
+    val speechIdle = com.example.util.BatteryMonitor.computeIdleWakePolicy(
+      powerSaverEnabled = true,
+      batterySaverMode = false,
+      lowPowerMode = false,
+      configuredSensitivity = com.example.util.WakeSensitivityLevel.BALANCED,
+      idleState = com.example.util.DeviceIdleState(isSpeechIdle = true),
+      batteryStatus = healthyBattery
+    )
+    assertEquals(com.example.util.WakeSensitivityLevel.LOW_POWER, speechIdle.effectiveSensitivity)
+    assertEquals("Inactivity Timeout", speechIdle.idleReason)
+    assertFalse(speechIdle.scanPartialResults)
+
+    // 4. Power Saver OFF: keeps HIGH sensitivity even if screen off
+    val powerSaverOff = com.example.util.BatteryMonitor.computeIdleWakePolicy(
+      powerSaverEnabled = false,
+      batterySaverMode = false,
+      lowPowerMode = false,
+      configuredSensitivity = com.example.util.WakeSensitivityLevel.HIGH,
+      idleState = com.example.util.DeviceIdleState(isScreenOff = true),
+      batteryStatus = healthyBattery
+    )
+    assertEquals(com.example.util.WakeSensitivityLevel.HIGH, powerSaverOff.effectiveSensitivity)
+    assertFalse(powerSaverOff.isPowerSaverThrottled)
+    assertTrue(powerSaverOff.scanPartialResults)
+  }
+
+  @Test
+  fun wakeWordDetector_handlesPossessivesAndMidSentenceMatches() {
+    val possessive = com.example.util.WakeWordDetector.detectWakeNickname(
+      transcript = "Jarvis's timer explain photosynthesis",
+      configuredNickname = "Jarvis",
+      sensitivity = com.example.util.WakeSensitivityLevel.BALANCED
+    )
+    assertTrue(possessive.matched)
+    assertEquals("timer explain photosynthesis", possessive.inlineCommand)
+
+    val midSentence = com.example.util.WakeWordDetector.detectWakeNickname(
+      transcript = "Wait a second Nova what is osmosis",
+      configuredNickname = "Nova",
+      sensitivity = com.example.util.WakeSensitivityLevel.BALANCED
+    )
+    assertTrue(midSentence.matched)
+    assertEquals("what is osmosis", midSentence.inlineCommand)
+
+    val lowStrictMid = com.example.util.WakeWordDetector.detectWakeNickname(
+      transcript = "Wait a second Nova what is osmosis",
+      configuredNickname = "Nova",
+      sensitivity = com.example.util.WakeSensitivityLevel.LOW_POWER
+    )
+    assertFalse("LOW_POWER should ignore unprefixed mid-sentence mentions", lowStrictMid.matched)
+  }
+
+  @Test
+  fun firestoreUserProfile_toCreateMapAndUpdateMap_omitDocumentIdAndIncludeRequiredFields() {
+    val profile = com.example.data.remote.FirestoreUserProfile(
+      id = "uid_12345",
+      userId = "uid_12345",
+      displayName = "Alex Student",
+      email = "alex@example.com",
+      wakeNickname = "Nova",
+      preferredVoiceSection = com.example.util.VoiceTargetSection.ANSWERS.name,
+      wakeWordEnabled = true,
+      lockScreenAccessEnabled = true,
+      updatedAtMillis = 1_760_950_000_000L
+    )
+
+    val createMap = profile.toCreateMap("uid_12345")
+    assertFalse("Document ID 'id' must NOT be serialized into payload", createMap.containsKey("id"))
+    assertEquals("uid_12345", createMap["userId"])
+    assertEquals("Alex Student", createMap["displayName"])
+    assertEquals("alex@example.com", createMap["email"])
+    assertEquals("Nova", createMap["wakeNickname"])
+    assertEquals("ANSWERS", createMap["preferredVoiceSection"])
+    assertEquals(true, createMap["wakeWordEnabled"])
+    assertEquals(true, createMap["lockScreenAccessEnabled"])
+    assertEquals(1_760_950_000_000L, createMap["updatedAtMillis"])
+    assertEquals(com.google.firebase.firestore.FieldValue.serverTimestamp(), createMap["createdAt"])
+    assertEquals(com.google.firebase.firestore.FieldValue.serverTimestamp(), createMap["updatedAt"])
+
+    val originalCreatedAt = com.google.firebase.Timestamp(1_760_900_000L, 0)
+    val updateMap = profile.toUpdateMap("uid_12345", originalCreatedAt)
+    assertFalse(updateMap.containsKey("id"))
+    assertEquals(originalCreatedAt, updateMap["createdAt"])
+    assertEquals(com.google.firebase.firestore.FieldValue.serverTimestamp(), updateMap["updatedAt"])
+  }
+
+  @Test
+  fun appPreferencesManager_validatesNicknameAndReconcilesRemoteUserProfileByTimestamp() {
+    assertFalse(com.example.util.AppPreferencesManager.isValidWakeNicknameInput(""))
+    assertFalse(com.example.util.AppPreferencesManager.isValidWakeNicknameInput(" "))
+    assertFalse(com.example.util.AppPreferencesManager.isValidWakeNicknameInput("J"))
+    assertFalse(com.example.util.AppPreferencesManager.isValidWakeNicknameInput("!!!"))
+    assertTrue(com.example.util.AppPreferencesManager.isValidWakeNicknameInput("No"))
+    assertTrue(com.example.util.AppPreferencesManager.isValidWakeNicknameInput("Hey Jarvis"))
+
+    // Start cleanly with no local customization timestamp (0L)
+    com.example.util.AppPreferencesManager.setWakeNickname(null, "LocalInit", updatedAtMillis = 1L)
+    // Newer remote profile should override older local value
+    val adoptedNewer = com.example.util.AppPreferencesManager.applyRemoteUserProfile(
+      context = null,
+      wakeNickname = "Nova",
+      preferredVoiceSectionName = com.example.util.VoiceTargetSection.ANSWERS.name,
+      wakeWordEnabled = true,
+      lockScreenAccessEnabled = false,
+      remoteUpdatedAtMillis = 5000L
+    )
+    assertTrue(adoptedNewer)
+    assertEquals("Nova", com.example.util.AppPreferencesManager.wakeNickname.value)
+    assertEquals(5000L, com.example.util.AppPreferencesManager.wakeNicknameUpdatedAtMillis.value)
+    assertEquals(com.example.util.VoiceTargetSection.ANSWERS, com.example.util.AppPreferencesManager.preferredVoiceSection.value)
+    assertTrue(com.example.util.AppPreferencesManager.wakeWordEnabled.value)
+    assertFalse(com.example.util.AppPreferencesManager.lockScreenAccessEnabled.value)
+
+    // Older remote snapshot must NOT clobber newer local change
+    com.example.util.AppPreferencesManager.setWakeNickname(null, "Atlas", updatedAtMillis = 9000L)
+    val rejectedOlder = com.example.util.AppPreferencesManager.applyRemoteUserProfile(
+      context = null,
+      wakeNickname = "OldCloudName",
+      preferredVoiceSectionName = com.example.util.VoiceTargetSection.LIVE_SENSE.name,
+      wakeWordEnabled = false,
+      lockScreenAccessEnabled = true,
+      remoteUpdatedAtMillis = 4000L
+    )
+    assertFalse(rejectedOlder)
+    assertEquals("Atlas", com.example.util.AppPreferencesManager.wakeNickname.value)
+    assertEquals(9000L, com.example.util.AppPreferencesManager.wakeNicknameUpdatedAtMillis.value)
+  }
+
+  @Test
+  fun doubtSegmentHighlighter_extractsUncertaintyMarkersAndBuildsMultiMarkerAnnotatedString() {
+    val doubtText = "I am confused and not sure why ATP synthase needs a proton gradient?"
+    val analysis = com.example.util.DoubtSegmentHighlighter.analyzeProcessedText(doubtText)
+
+    assertTrue(analysis.hasUncertaintySignals)
+    assertTrue(analysis.flaggedSegments.isNotEmpty())
+    assertTrue(analysis.markers.any { it.category == com.example.util.MarkerCategory.HESITATION_MARKER && it.text.equals("confused", ignoreCase = true) })
+    assertTrue(analysis.markers.any { it.category == com.example.util.MarkerCategory.HESITATION_MARKER && it.text.equals("not sure", ignoreCase = true) })
+    assertTrue(analysis.markers.any { it.category == com.example.util.MarkerCategory.QUESTION_TOKEN && it.text.equals("why", ignoreCase = true) })
+    assertTrue(analysis.markers.any { it.category == com.example.util.MarkerCategory.QUESTION_TOKEN && it.text == "?" })
+
+    val annotated = com.example.util.DoubtSegmentHighlighter.buildMultiMarkerAnnotatedString(
+      text = doubtText,
+      analysis = analysis,
+      doubtBackground = androidx.compose.ui.graphics.Color.Yellow,
+      doubtForeground = androidx.compose.ui.graphics.Color.Black,
+      uncertaintyBackground = androidx.compose.ui.graphics.Color.Cyan,
+      uncertaintyForeground = androidx.compose.ui.graphics.Color.Black,
+      questionCueBackground = androidx.compose.ui.graphics.Color.Magenta,
+      questionCueForeground = androidx.compose.ui.graphics.Color.White
+    )
+    assertTrue("Expected layered SpanStyles for doubt span and inline markers", annotated.spanStyles.size >= 4)
+
+    val neutralAnalysis = com.example.util.DoubtSegmentHighlighter.analyzeProcessedText(
+      "The lecture covered cellular respiration in eukaryotic cells."
+    )
+    assertFalse(neutralAnalysis.hasUncertaintySignals)
+    assertTrue(neutralAnalysis.markers.isEmpty())
+  }
 }
-
-
-
-

@@ -1,10 +1,13 @@
 package com.example.util
 
+import android.app.KeyguardManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.os.BatteryManager
+import android.os.Build
 import android.os.PowerManager
+import com.example.service.ListeningStateManager
 
 data class DeviceBatteryStatus(
     val levelPercent: Int,
@@ -12,12 +15,46 @@ data class DeviceBatteryStatus(
     val isLowBattery: Boolean
 )
 
+data class DeviceIdleState(
+    val isScreenOff: Boolean = false,
+    val isKeyguardLocked: Boolean = false,
+    val isOsDeviceIdle: Boolean = false,
+    val isSpeechIdle: Boolean = false
+) {
+    val isIdle: Boolean
+        get() = isScreenOff || isKeyguardLocked || isOsDeviceIdle || isSpeechIdle
+
+    val reasonLabel: String
+        get() = when {
+            isOsDeviceIdle -> "Device Doze Idle"
+            isScreenOff -> "Screen Off"
+            isKeyguardLocked -> "Lock Screen Idle"
+            isSpeechIdle -> "Inactivity Timeout"
+            else -> "Active"
+        }
+}
+
+data class IdleWakePolicy(
+    val powerSaverEnabled: Boolean = false,
+    val isDeviceIdle: Boolean = false,
+    val idleReason: String = "Active",
+    val configuredSensitivity: WakeSensitivityLevel = WakeSensitivityLevel.BALANCED,
+    val effectiveSensitivity: WakeSensitivityLevel = WakeSensitivityLevel.BALANCED,
+    val isPowerSaverThrottled: Boolean = false,
+    val scanPartialResults: Boolean = true,
+    val restartCooldownMs: Long = 450L,
+    val minSilenceCompleteMs: Long = 800L,
+    val minInputLengthMs: Long = 450L,
+    val holdContinuousWakeLock: Boolean = true
+)
+
 /**
- * Reads device battery percentage and OS power-save status to help Battery Saver mode
- * throttle visualizer animations and pause background voice capture when battery is low.
+ * Reads device battery percentage, OS power-save status, and device idle state (screen off,
+ * keyguard locked, Doze mode, or speech inactivity) to power DoubtSense Power Saver mode.
  */
 object BatteryMonitor {
     const val LOW_BATTERY_THRESHOLD_PERCENT = 20
+    const val IDLE_SPEECH_TIMEOUT_MS = 120_000L
 
     fun getBatteryStatus(context: Context): DeviceBatteryStatus {
         val appCtx = context.applicationContext
@@ -30,6 +67,102 @@ object BatteryMonitor {
             levelPercent = batteryLevel,
             isPowerSaveMode = isOsPowerSave,
             isLowBattery = low
+        )
+    }
+
+    fun getDeviceIdleState(
+        context: Context,
+        lastSpeechActivityMillis: Long = 0L,
+        nowMillis: Long = System.currentTimeMillis()
+    ): DeviceIdleState {
+        val appCtx = context.applicationContext
+        val powerManager = appCtx.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val keyguardManager = appCtx.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+
+        val screenOff = runCatching { powerManager?.isInteractive == false }.getOrDefault(false)
+        val keyguardLocked = runCatching { keyguardManager?.isKeyguardLocked == true }.getOrDefault(false)
+        val osDeviceIdle = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            runCatching { powerManager?.isDeviceIdleMode == true }.getOrDefault(false)
+        } else {
+            false
+        }
+        val speechIdle = lastSpeechActivityMillis > 0L &&
+            (nowMillis - lastSpeechActivityMillis) >= IDLE_SPEECH_TIMEOUT_MS
+
+        return DeviceIdleState(
+            isScreenOff = screenOff,
+            isKeyguardLocked = keyguardLocked,
+            isOsDeviceIdle = osDeviceIdle,
+            isSpeechIdle = speechIdle
+        )
+    }
+
+    /**
+     * Pure deterministic policy calculation for wake-word sensitivity and listener duty cycling.
+     */
+    fun computeIdleWakePolicy(
+        powerSaverEnabled: Boolean,
+        batterySaverMode: Boolean,
+        lowPowerMode: Boolean,
+        configuredSensitivity: WakeSensitivityLevel,
+        idleState: DeviceIdleState,
+        batteryStatus: DeviceBatteryStatus
+    ): IdleWakePolicy {
+        val saverEngaged = powerSaverEnabled || batterySaverMode || batteryStatus.isPowerSaveMode
+        val shouldThrottleIdle = saverEngaged && idleState.isIdle
+
+        val effectiveSensitivity = when {
+            shouldThrottleIdle -> WakeSensitivityLevel.LOW_POWER
+            batteryStatus.isPowerSaveMode && powerSaverEnabled -> WakeSensitivityLevel.LOW_POWER
+            (powerSaverEnabled || lowPowerMode) && configuredSensitivity == WakeSensitivityLevel.HIGH ->
+                WakeSensitivityLevel.BALANCED
+            else -> configuredSensitivity
+        }
+
+        val scanPartialResults = effectiveSensitivity != WakeSensitivityLevel.LOW_POWER
+        val restartCooldownMs = when {
+            shouldThrottleIdle -> 2500L
+            saverEngaged || lowPowerMode -> 1100L
+            else -> 400L
+        }
+        val minSilenceCompleteMs = when {
+            shouldThrottleIdle -> 2200L
+            saverEngaged || lowPowerMode -> 1400L
+            else -> 800L
+        }
+        val minInputLengthMs = if (shouldThrottleIdle) 900L else 450L
+        val holdContinuousWakeLock = !shouldThrottleIdle && !batteryStatus.isPowerSaveMode
+
+        return IdleWakePolicy(
+            powerSaverEnabled = powerSaverEnabled,
+            isDeviceIdle = idleState.isIdle,
+            idleReason = idleState.reasonLabel,
+            configuredSensitivity = configuredSensitivity,
+            effectiveSensitivity = effectiveSensitivity,
+            isPowerSaverThrottled = shouldThrottleIdle ||
+                (powerSaverEnabled && effectiveSensitivity != configuredSensitivity),
+            scanPartialResults = scanPartialResults,
+            restartCooldownMs = restartCooldownMs,
+            minSilenceCompleteMs = minSilenceCompleteMs,
+            minInputLengthMs = minInputLengthMs,
+            holdContinuousWakeLock = holdContinuousWakeLock
+        )
+    }
+
+    fun resolveIdleWakePolicy(
+        context: Context,
+        lastSpeechActivityMillis: Long = 0L,
+        nowMillis: Long = System.currentTimeMillis()
+    ): IdleWakePolicy {
+        val batteryStatus = getBatteryStatus(context)
+        val idleState = getDeviceIdleState(context, lastSpeechActivityMillis, nowMillis)
+        return computeIdleWakePolicy(
+            powerSaverEnabled = AppPreferencesManager.powerSaverMode.value,
+            batterySaverMode = AppPreferencesManager.batterySaverMode.value,
+            lowPowerMode = ListeningStateManager.lowPowerMode.value,
+            configuredSensitivity = AppPreferencesManager.wakeSensitivity.value,
+            idleState = idleState,
+            batteryStatus = batteryStatus
         )
     }
 
@@ -54,3 +187,4 @@ object BatteryMonitor {
         return if (cap in 0..100) cap else 100
     }
 }
+

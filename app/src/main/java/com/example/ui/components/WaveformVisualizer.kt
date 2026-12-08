@@ -65,43 +65,51 @@ fun WaveformVisualizer(
     isListening: Boolean,
     audioRms: Float,
     batterySaverActive: Boolean = false,
+    isWakeStandby: Boolean = false,
+    wakeNickname: String = "",
     modifier: Modifier = Modifier
 ) {
+    val isAnimating = isListening || isWakeStandby
     val waveDuration = if (batterySaverActive) 4500 else 1800
     val pulseDuration = if (batterySaverActive) 3400 else 1400
 
-    // Continuous harmonic phase transition for natural fluid wave motion
-    val infiniteTransition = rememberInfiniteTransition(label = "waveform_anim")
-    val phase by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 6.28318f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = waveDuration, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "phase"
-    )
-
-    // Concentric pulse wave for the live audio beacon
-    val pulseProgress1 by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = pulseDuration, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "pulse_progress_1"
-    )
-
-    val pulseProgress2 by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = pulseDuration, delayMillis = pulseDuration / 2, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "pulse_progress_2"
-    )
+    val phase: Float
+    val pulseProgress1: Float
+    val pulseProgress2: Float
+    if (isAnimating) {
+        val infiniteTransition = rememberInfiniteTransition(label = "waveform_anim")
+        phase = infiniteTransition.animateFloat(
+            initialValue = 0f,
+            targetValue = 6.28318f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = waveDuration, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "phase"
+        ).value
+        pulseProgress1 = infiniteTransition.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = pulseDuration, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "pulse_progress_1"
+        ).value
+        pulseProgress2 = infiniteTransition.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = pulseDuration, delayMillis = pulseDuration / 2, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "pulse_progress_2"
+        ).value
+    } else {
+        phase = 0f
+        pulseProgress1 = 0f
+        pulseProgress2 = 0f
+    }
 
     // Smooth responsive RMS multiplier
     val smoothedRms by animateFloatAsState(
@@ -124,10 +132,18 @@ fun WaveformVisualizer(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            // Live Status Indicator with Pulsing REC Beacon
+            // Live Status Indicator with Pulsing Beacon
             Row(verticalAlignment = Alignment.CenterVertically) {
-                val dotColor = if (isListening) RoseError else Color(0xFF64748B)
-                val dotScale = if (isListening) (0.8f + (pulseProgress1 * 0.4f)) else 1f
+                val dotColor = when {
+                    isListening -> RoseError
+                    isWakeStandby -> EmeraldSuccess
+                    else -> Color(0xFF64748B)
+                }
+                val dotScale = when {
+                    isListening -> 0.8f + (pulseProgress1 * 0.4f)
+                    isWakeStandby -> 0.82f + (pulseProgress1 * 0.36f)
+                    else -> 1f
+                }
                 Box(
                     modifier = Modifier
                         .size(8.dp)
@@ -137,10 +153,19 @@ fun WaveformVisualizer(
                 )
                 Spacer(modifier = Modifier.width(6.dp))
                 Text(
-                    text = if (isListening) "LIVE AUDIO CAPTURE" else "AUDIO FEED INACTIVE",
+                    text = when {
+                        isListening -> "LIVE AUDIO CAPTURE"
+                        isWakeStandby && wakeNickname.isNotBlank() -> "WAKE LISTENING • ${wakeNickname.uppercase()}"
+                        isWakeStandby -> "WAKE WORD STANDBY"
+                        else -> "AUDIO FEED INACTIVE"
+                    },
                     style = MaterialTheme.typography.labelSmall.copy(
                         fontWeight = FontWeight.Bold,
-                        color = if (isListening) ElectricCyan else Color(0xFF94A3B8),
+                        color = when {
+                            isListening -> ElectricCyan
+                            isWakeStandby -> EmeraldSuccess
+                            else -> Color(0xFF94A3B8)
+                        },
                         letterSpacing = 1.sp,
                         fontSize = 10.sp
                     ),
@@ -169,6 +194,16 @@ fun WaveformVisualizer(
                         )
                     )
                 }
+            } else if (isWakeStandby) {
+                Text(
+                    text = "READY",
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        color = EmeraldSuccess,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 10.sp
+                    )
+                )
             } else {
                 Text(
                     text = "STANDBY",
@@ -194,22 +229,29 @@ fun WaveformVisualizer(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(84.dp)
+                    .then(
+                        if (!isListening && isWakeStandby) {
+                            Modifier.testTag("hero_wake_pulse_canvas")
+                        } else {
+                            Modifier
+                        }
+                    )
             ) {
                 val width = size.width
                 val height = size.height
                 val centerX = width / 2f
                 val centerY = height / 2f
 
-                // 1. Live Pulse Rings around Center when Listening
-                if (isListening) {
-                    val maxRadius = height * 0.52f
-                    val rmsBonus = (smoothedRms / 10f) * 12.dp.toPx()
+                // 1. Live Pulse Rings around Center when Listening or in Wake-Word Standby
+                if (isListening || isWakeStandby) {
+                    val maxRadius = height * if (isListening) 0.52f else 0.46f
+                    val rmsBonus = if (isListening) (smoothedRms / 10f) * 12.dp.toPx() else 0f
 
                     // Ring 1
                     val r1 = (pulseProgress1 * maxRadius + rmsBonus).coerceAtLeast(8.dp.toPx())
-                    val alpha1 = (1f - pulseProgress1).coerceIn(0f, 1f) * 0.45f
+                    val alpha1 = (1f - pulseProgress1).coerceIn(0f, 1f) * if (isListening) 0.45f else 0.52f
                     drawCircle(
-                        color = ElectricCyan.copy(alpha = alpha1),
+                        color = (if (isListening) ElectricCyan else EmeraldSuccess).copy(alpha = alpha1),
                         radius = r1,
                         center = Offset(centerX, centerY),
                         style = Stroke(width = 2.dp.toPx())
@@ -217,9 +259,9 @@ fun WaveformVisualizer(
 
                     // Ring 2
                     val r2 = (pulseProgress2 * maxRadius + rmsBonus).coerceAtLeast(8.dp.toPx())
-                    val alpha2 = (1f - pulseProgress2).coerceIn(0f, 1f) * 0.35f
+                    val alpha2 = (1f - pulseProgress2).coerceIn(0f, 1f) * if (isListening) 0.35f else 0.40f
                     drawCircle(
-                        color = NeonViolet.copy(alpha = alpha2),
+                        color = (if (isListening) NeonViolet else ElectricCyan).copy(alpha = alpha2),
                         radius = r2,
                         center = Offset(centerX, centerY),
                         style = Stroke(width = 1.5.dp.toPx())
@@ -228,7 +270,11 @@ fun WaveformVisualizer(
 
                 // 2. Center Baseline Glow
                 drawLine(
-                    color = if (isListening) ElectricCyan.copy(alpha = 0.2f) else Slate800,
+                    color = when {
+                        isListening -> ElectricCyan.copy(alpha = 0.2f)
+                        isWakeStandby -> EmeraldSuccess.copy(alpha = 0.22f)
+                        else -> Slate800
+                    },
                     start = Offset(0f, centerY),
                     end = Offset(width, centerY),
                     strokeWidth = 1.dp.toPx()
@@ -244,51 +290,47 @@ fun WaveformVisualizer(
                     0.10f
                 }
 
+                val evenBarColor = when {
+                    isListening -> ElectricCyan.copy(alpha = 0.90f)
+                    isWakeStandby -> EmeraldSuccess.copy(alpha = 0.68f)
+                    else -> Color(0xFF334155).copy(alpha = 0.36f)
+                }
+                val oddBarColor = when {
+                    isListening -> NeonViolet.copy(alpha = 0.88f)
+                    isWakeStandby -> ElectricCyan.copy(alpha = 0.64f)
+                    else -> Color(0xFF1E293B).copy(alpha = 0.32f)
+                }
+
                 for (i in 0 until barCount) {
                     val normalizedX = i.toFloat() / barCount
                     val distanceFromCenter = kotlin.math.abs(i - (barCount / 2f)) / (barCount / 2f)
                     val centerAttenuation = 1f - (distanceFromCenter * 0.35f)
 
-                    val waveHeight = if (isListening) {
-                        // Multi-harmonic sinusoidal wave formula
-                        val primarySine = sin(normalizedX * 10f + phase).toFloat()
-                        val secondarySine = sin(normalizedX * 18f - phase * 1.4f).toFloat() * 0.5f
-                        val combinedWave = (primarySine + secondarySine + 1.5f) / 3f
+                    val waveHeight = when {
+                        isListening -> {
+                            val primarySine = sin(normalizedX * 10f + phase).toFloat()
+                            val secondarySine = sin(normalizedX * 18f - phase * 1.4f).toFloat() * 0.5f
+                            val combinedWave = (primarySine + secondarySine + 1.5f) / 3f
 
-                        val dynamicHeight = height * 0.85f * activeMultiplier * combinedWave * centerAttenuation
-                        dynamicHeight.coerceIn(8.dp.toPx(), height * 0.92f)
-                    } else {
-                        // Subtle gentle resting breathing animation
-                        val idleWave = sin(normalizedX * 6f + phase * 0.5f).toFloat()
-                        (6.dp.toPx() + (idleWave * 2.dp.toPx())).coerceAtLeast(4.dp.toPx())
+                            val dynamicHeight = height * 0.85f * activeMultiplier * combinedWave * centerAttenuation
+                            dynamicHeight.coerceIn(8.dp.toPx(), height * 0.92f)
+                        }
+                        isWakeStandby -> {
+                            val ambientSine = sin(normalizedX * 7f + phase).toFloat()
+                            val rippleHeight = (10.dp.toPx() + ((ambientSine + 1f) * 0.5f * 14.dp.toPx())) * centerAttenuation
+                            rippleHeight.coerceIn(6.dp.toPx(), height * 0.42f)
+                        }
+                        else -> {
+                            val idleWave = sin(normalizedX * 6f).toFloat()
+                            (6.dp.toPx() + (idleWave * 2.dp.toPx())).coerceAtLeast(4.dp.toPx())
+                        }
                     }
 
                     val x = i * barSpacing + (barSpacing - barWidth) / 2f
                     val top = centerY - waveHeight / 2f
 
-                    // Color gradient for active waveform
-                    val topColor = if (isListening) {
-                        if (i % 2 == 0) ElectricCyan else NeonViolet
-                    } else {
-                        Color(0xFF334155)
-                    }
-                    val bottomColor = if (isListening) {
-                        if (i % 2 == 0) NeonViolet else ElectricCyan
-                    } else {
-                        Color(0xFF1E293B)
-                    }
-
-                    val gradientBrush = Brush.verticalGradient(
-                        colors = listOf(
-                            topColor.copy(alpha = if (isListening) 0.95f else 0.4f),
-                            bottomColor.copy(alpha = if (isListening) 0.80f else 0.25f)
-                        ),
-                        startY = top,
-                        endY = top + waveHeight
-                    )
-
                     drawRoundRect(
-                        brush = gradientBrush,
+                        color = if (i % 2 == 0) evenBarColor else oddBarColor,
                         topLeft = Offset(x, top),
                         size = Size(barWidth, waveHeight),
                         cornerRadius = CornerRadius(barWidth / 2f, barWidth / 2f)

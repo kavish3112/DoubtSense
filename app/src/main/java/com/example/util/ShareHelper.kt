@@ -228,4 +228,26 @@ object ShareHelper {
         )
         shareDoubt(context, doubt, ShareFormat.FULL_SUMMARY)
     }
+
+    /**
+     * Shares a formatted plain-text / Markdown summary of the current conversation directly
+     * via the Android share sheet.
+     */
+    fun sharePlainTextSummary(
+        context: Context,
+        summaryText: String,
+        subject: String = "DoubtSense Conversation Summary"
+    ) {
+        val cleanSummary = summaryText.trim()
+        if (cleanSummary.isBlank()) return
+        val sendIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_SUBJECT, subject)
+            putExtra(Intent.EXTRA_TEXT, cleanSummary)
+        }
+        val chooserIntent = Intent.createChooser(sendIntent, "Share Conversation Summary To...").apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(chooserIntent)
+    }
 }

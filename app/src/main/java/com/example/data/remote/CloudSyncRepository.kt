@@ -5,6 +5,7 @@ import com.example.R
 import com.example.data.model.ConversationSession
 import com.example.data.model.DoubtItem
 import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
@@ -61,11 +62,71 @@ class CloudSyncRepository(
             }
     }
 
+    private fun userProfileDoc(userId: String) =
+        db.collection("users").document(userId)
+
     private fun doubtsCollection(userId: String) =
         db.collection("users").document(userId).collection("doubts")
 
     private fun sessionsCollection(userId: String) =
         db.collection("users").document(userId).collection("sessions")
+
+    fun observeUserProfile(userId: String): Flow<FirestoreUserProfile?> {
+        return userProfileDoc(userId)
+            .snapshots()
+            .map { snapshot -> FirestoreUserProfile.fromSnapshot(snapshot) }
+    }
+
+    suspend fun getUserProfile(userId: String): Result<FirestoreUserProfile?> {
+        val docRef = userProfileDoc(userId)
+        return try {
+            if (auth != null) {
+                val signedInUid = auth.currentUser?.uid
+                    ?: throw IllegalStateException("User must be signed in with Google before reading profile.")
+                check(signedInUid == userId) { "Signed-in user mismatch; refusing cross-user profile read." }
+            }
+            val snap = docRef.get().await()
+            Result.success(FirestoreUserProfile.fromSnapshot(snap))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.GET, docRef.path, auth)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun upsertUserProfile(
+        userId: String,
+        profile: FirestoreUserProfile
+    ): Result<FirestoreUserProfile> {
+        val docRef = userProfileDoc(userId)
+        return try {
+            if (auth != null) {
+                val signedInUid = auth.currentUser?.uid
+                    ?: throw IllegalStateException("User must be signed in with Google before saving profile.")
+                check(signedInUid == userId) { "Signed-in user mismatch; refusing cross-user profile write." }
+            }
+            require(ConversationSession.isValidCloudId(userId)) { "Invalid user ID for Firestore profile path." }
+            val existingSnap = docRef.get().await()
+            val normalized = profile.copy(
+                id = userId,
+                userId = userId,
+                updatedAtMillis = profile.updatedAtMillis.coerceAtLeast(1L)
+            )
+            val existingCreatedAt = existingSnap.getTimestamp("createdAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            if (existingSnap.exists() && existingCreatedAt != null) {
+                docRef.update(normalized.toUpdateMap(userId, existingCreatedAt)).await()
+            } else {
+                docRef.set(normalized.toCreateMap(userId)).await()
+            }
+            Result.success(normalized)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, docRef.path, auth)
+            Result.failure(e)
+        }
+    }
 
     fun observeDoubts(userId: String): Flow<List<FirestoreDoubtBackup>> {
         return doubtsCollection(userId)

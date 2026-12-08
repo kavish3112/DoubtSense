@@ -125,7 +125,10 @@ fun DoubtCard(
 ) {
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
-    var showDetailed by remember(doubt.id) { mutableStateOf(initialExpandedDetailed) }
+    val defaultExplanationDepth by AppPreferencesManager.explanationDepth.collectAsState()
+    var showDetailed by remember(doubt.id, defaultExplanationDepth) {
+        mutableStateOf(initialExpandedDetailed || defaultExplanationDepth.equals("In-Depth", ignoreCase = true))
+    }
     var showShareMenu by remember { mutableStateOf(false) }
     var showTagMenu by remember { mutableStateOf(false) }
     var showInteractiveClarification by remember(doubt.id) { mutableStateOf(doubt.isAmbiguous) }
@@ -145,10 +148,6 @@ fun DoubtCard(
     val isTtsSpeaking by TtsManager.isSpeaking.collectAsState()
     val isTtsPaused by TtsManager.isPaused.collectAsState()
     val currentlySpeakingId by TtsManager.currentlySpeakingDoubtId.collectAsState()
-    val spokenText by TtsManager.spokenText.collectAsState()
-    val spokenRange by TtsManager.spokenRange.collectAsState()
-    val ttsSpeechRate by AppPreferencesManager.ttsSpeechRate.collectAsState()
-    val ttsSpeechPitch by AppPreferencesManager.ttsSpeechPitch.collectAsState()
 
     val isThisDoubtSpeaking = isTtsSpeaking && currentlySpeakingId == doubt.id
     val isThisDoubtPaused = isTtsPaused && currentlySpeakingId == doubt.id
@@ -614,15 +613,25 @@ fun DoubtCard(
                 )
             ) {
                 Column(modifier = Modifier.padding(14.dp)) {
+                    val activeSpokenText = if (isThisDoubtActive) {
+                        TtsManager.spokenText.collectAsState().value
+                    } else {
+                        null
+                    }
+                    val activeSpokenRange = if (isThisDoubtActive) {
+                        TtsManager.spokenRange.collectAsState().value
+                    } else {
+                        null
+                    }
                     if (!showDetailed) {
-                        val quickDisplay = remember(doubt.quickAnswer, searchQuery, isThisDoubtActive, spokenText, spokenRange) {
+                        val quickDisplay = remember(doubt.quickAnswer, searchQuery, isThisDoubtActive, activeSpokenText, activeSpokenRange) {
                             if (searchQuery.isNotBlank()) {
                                 SemanticSearchHelper.buildHighlightedAnnotatedString(doubt.quickAnswer, searchQuery, highlightBg, highlightFg)
                             } else {
                                 buildTtsHighlightedText(
                                     displayText = doubt.quickAnswer,
-                                    fullSpokenText = if (isThisDoubtActive) spokenText else null,
-                                    spokenRange = if (isThisDoubtActive) spokenRange else null,
+                                    fullSpokenText = activeSpokenText,
+                                    spokenRange = activeSpokenRange,
                                     highlightBg = highlightBg,
                                     highlightFg = highlightFg
                                 )
@@ -636,14 +645,14 @@ fun DoubtCard(
                             )
                         )
                     } else {
-                        val detailedDisplay = remember(doubt.detailedAnswer, searchQuery, isThisDoubtActive, spokenText, spokenRange) {
+                        val detailedDisplay = remember(doubt.detailedAnswer, searchQuery, isThisDoubtActive, activeSpokenText, activeSpokenRange) {
                             if (searchQuery.isNotBlank()) {
                                 SemanticSearchHelper.buildHighlightedAnnotatedString(doubt.detailedAnswer, searchQuery, highlightBg, highlightFg)
                             } else {
                                 buildTtsHighlightedText(
                                     displayText = doubt.detailedAnswer,
-                                    fullSpokenText = if (isThisDoubtActive) spokenText else null,
-                                    spokenRange = if (isThisDoubtActive) spokenRange else null,
+                                    fullSpokenText = activeSpokenText,
+                                    spokenRange = activeSpokenRange,
                                     highlightBg = highlightBg,
                                     highlightFg = highlightFg
                                 )
@@ -813,14 +822,18 @@ fun DoubtCard(
 
             Spacer(modifier = Modifier.height(10.dp))
             AnimatedVisibility(visible = isThisDoubtActive || showTtsControls) {
+                val panelSpokenText by TtsManager.spokenText.collectAsState()
+                val panelSpokenRange by TtsManager.spokenRange.collectAsState()
+                val panelSpeechRate by AppPreferencesManager.ttsSpeechRate.collectAsState()
+                val panelSpeechPitch by AppPreferencesManager.ttsSpeechPitch.collectAsState()
                 Column(modifier = Modifier.padding(bottom = 10.dp)) {
                     TtsControlPanel(
                         isSpeaking = isThisDoubtSpeaking,
                         isPaused = isThisDoubtPaused,
-                        spokenText = spokenText,
-                        spokenRange = spokenRange,
-                        speechRate = ttsSpeechRate,
-                        speechPitch = ttsSpeechPitch,
+                        spokenText = panelSpokenText,
+                        spokenRange = panelSpokenRange,
+                        speechRate = panelSpeechRate,
+                        speechPitch = panelSpeechPitch,
                         onPlayPauseResume = {
                             if (isThisDoubtActive) {
                                 TtsManager.togglePauseResume(context)

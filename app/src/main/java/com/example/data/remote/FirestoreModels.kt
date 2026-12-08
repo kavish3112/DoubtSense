@@ -1,7 +1,11 @@
 package com.example.data.remote
 
+import androidx.annotation.Keep
 import com.example.data.model.ConversationSession
 import com.example.data.model.DoubtItem
+import com.example.util.AppPreferencesManager
+import com.example.util.VoiceTargetSection
+import com.example.util.WakeWordDetector
 import com.google.firebase.Timestamp
 import com.google.firebase.firestore.DocumentId
 import com.google.firebase.firestore.DocumentSnapshot
@@ -10,6 +14,7 @@ import com.google.firebase.firestore.IgnoreExtraProperties
 import com.google.firebase.firestore.PropertyName
 import com.google.firebase.firestore.ServerTimestamp
 
+@Keep
 @IgnoreExtraProperties
 data class FirestoreDoubtBackup(
     @DocumentId
@@ -272,6 +277,7 @@ data class FirestoreDoubtBackup(
     }
 }
 
+@Keep
 @IgnoreExtraProperties
 data class FirestoreSessionBackup(
     @DocumentId
@@ -447,3 +453,93 @@ data class FirestoreSessionBackup(
         }
     }
 }
+
+@Keep
+@IgnoreExtraProperties
+data class FirestoreUserProfile(
+    @DocumentId
+    val id: String = "",
+    val userId: String = "",
+    val displayName: String = "",
+    val email: String = "",
+    val wakeNickname: String = AppPreferencesManager.DEFAULT_WAKE_NICKNAME,
+    val preferredVoiceSection: String = VoiceTargetSection.LIVE_SENSE.name,
+    val wakeWordEnabled: Boolean = false,
+    val lockScreenAccessEnabled: Boolean = true,
+    val updatedAtMillis: Long = 0L,
+    @ServerTimestamp
+    val createdAt: Timestamp? = null,
+    @ServerTimestamp
+    val updatedAt: Timestamp? = null
+) {
+    private fun baseFieldMap(uid: String): MutableMap<String, Any?> {
+        val cleanNickname = WakeWordDetector.sanitizeNickname(wakeNickname)
+            .ifBlank { AppPreferencesManager.DEFAULT_WAKE_NICKNAME }
+            .take(32)
+        val safeSection = if (preferredVoiceSection == VoiceTargetSection.ANSWERS.name) {
+            VoiceTargetSection.ANSWERS.name
+        } else {
+            VoiceTargetSection.LIVE_SENSE.name
+        }
+        return mutableMapOf(
+            "userId" to uid,
+            "displayName" to displayName.trim().take(120).ifBlank { null },
+            "email" to email.trim().take(254).ifBlank { null },
+            "wakeNickname" to cleanNickname,
+            "preferredVoiceSection" to safeSection,
+            "wakeWordEnabled" to wakeWordEnabled,
+            "lockScreenAccessEnabled" to lockScreenAccessEnabled,
+            "updatedAtMillis" to updatedAtMillis.coerceAtLeast(0L)
+        )
+    }
+
+    fun toCreateMap(uid: String): Map<String, Any> {
+        val raw = baseFieldMap(uid).apply {
+            put("createdAt", FieldValue.serverTimestamp())
+            put("updatedAt", FieldValue.serverTimestamp())
+        }
+        @Suppress("UNCHECKED_CAST")
+        return raw.filterValues { it != null } as Map<String, Any>
+    }
+
+    fun toUpdateMap(uid: String, existingCreatedAt: Timestamp): Map<String, Any> {
+        val raw = baseFieldMap(uid).apply {
+            put("createdAt", existingCreatedAt)
+            put("updatedAt", FieldValue.serverTimestamp())
+        }
+        @Suppress("UNCHECKED_CAST")
+        return raw.filterValues { it != null } as Map<String, Any>
+    }
+
+    companion object {
+        fun fromSnapshot(doc: DocumentSnapshot): FirestoreUserProfile? {
+            if (!doc.exists()) return null
+            val estimatedUpdated = doc.getTimestamp("updatedAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            val updatedMs = (doc.get("updatedAtMillis") as? Number)?.toLong()
+                ?: estimatedUpdated?.toDate()?.time
+                ?: 0L
+            val rawSection = doc.getString("preferredVoiceSection").orEmpty()
+            val safeSection = if (rawSection == VoiceTargetSection.ANSWERS.name) {
+                VoiceTargetSection.ANSWERS.name
+            } else {
+                VoiceTargetSection.LIVE_SENSE.name
+            }
+            val cleanNickname = WakeWordDetector.sanitizeNickname(doc.getString("wakeNickname").orEmpty())
+                .ifBlank { AppPreferencesManager.DEFAULT_WAKE_NICKNAME }
+            return FirestoreUserProfile(
+                id = doc.id,
+                userId = doc.getString("userId").orEmpty().ifBlank { doc.id },
+                displayName = doc.getString("displayName").orEmpty(),
+                email = doc.getString("email").orEmpty(),
+                wakeNickname = cleanNickname,
+                preferredVoiceSection = safeSection,
+                wakeWordEnabled = doc.getBoolean("wakeWordEnabled") ?: false,
+                lockScreenAccessEnabled = doc.getBoolean("lockScreenAccessEnabled") ?: true,
+                updatedAtMillis = updatedMs.coerceAtLeast(0L),
+                createdAt = doc.getTimestamp("createdAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE),
+                updatedAt = estimatedUpdated
+            )
+        }
+    }
+}
+

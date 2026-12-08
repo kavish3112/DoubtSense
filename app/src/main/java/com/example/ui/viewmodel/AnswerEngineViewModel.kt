@@ -17,11 +17,15 @@ import com.example.util.AppPreferencesManager
 import com.example.util.BatteryMonitor
 import com.example.util.ExportDocumentFormat
 import com.example.util.ListeningCaptureMode
+import com.example.util.SemanticSearchHelper
 import com.example.util.ShareHelper
 import com.example.util.ThemeMode
 import com.example.util.TtsManager
+import com.example.util.VibrationHelper
 import com.example.util.VoiceCommand
 import com.example.util.VoiceCommandProcessor
+import com.example.util.VoiceTargetSection
+import com.example.util.WakeWordDetector
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -91,10 +95,15 @@ class AnswerEngineViewModel(
     private val _summarizingItemIds = MutableStateFlow<Set<Long>>(emptySet())
     val summarizingItemIds: StateFlow<Set<Long>> = _summarizingItemIds.asStateFlow()
 
-    private val _cachedOfflineResults = MutableStateFlow(
-        OfflineResponseCache.getCachedResults(application)
-    )
+    private val _cachedOfflineResults = MutableStateFlow<List<AnswerEngineResult>>(emptyList())
     val cachedOfflineResults: StateFlow<List<AnswerEngineResult>> = _cachedOfflineResults.asStateFlow()
+    val fullOfflineHistory: StateFlow<List<AnswerEngineResult>> = OfflineResponseCache.offlineHistoryFlow
+
+    init {
+        viewModelScope.launch(Dispatchers.IO) {
+            _cachedOfflineResults.value = OfflineResponseCache.getCachedResults(getApplication())
+        }
+    }
 
     val aiResponseLanguage: StateFlow<String> = AppPreferencesManager.aiResponseLanguage
     val listeningCaptureMode: StateFlow<ListeningCaptureMode> = AppPreferencesManager.listeningCaptureMode
@@ -103,16 +112,20 @@ class AnswerEngineViewModel(
 
     /**
      * Reactive Q&A history backed by Room (`doubts` table), pinned favorites first.
+     * Automatically mirrors answered items into the persistent offline cache.
      */
     val recentAnswers: StateFlow<List<AnswerEngineResult>> = repository.allDoubts
         .map { doubts ->
+            withContext(Dispatchers.IO) {
+                OfflineResponseCache.syncFromDoubts(getApplication(), doubts)
+            }
             DoubtRepository.sortWithPinnedFirst(doubts)
                 .take(40)
                 .map { AnswerEngineResult.fromDoubtItem(it) }
         }
         .stateIn(
             scope = viewModelScope,
-            started = SharingStarted.WhileSubscribed(5_000L),
+            started = SharingStarted.WhileSubscribed(0L),
             initialValue = emptyList()
         )
 
@@ -151,13 +164,17 @@ class AnswerEngineViewModel(
         }
 
         override fun onFinalTranscriptReady(transcript: String) {
-            _queryInput.value = transcript
-            if (tryExecuteVoiceCommand(transcript)) {
+            val resolved = resolveTranscriptForAnswer(transcript) ?: run {
+                _uiState.value = AnswerEngineUiState.Idle
+                return
+            }
+            _queryInput.value = resolved
+            if (tryExecuteVoiceCommand(resolved)) {
                 _uiState.value = AnswerEngineUiState.Idle
                 return
             }
             submitQueryToAnswerEngine(
-                query = transcript,
+                query = resolved,
                 capturedViaVoice = true
             )
         }
@@ -204,6 +221,9 @@ class AnswerEngineViewModel(
     fun startMicrophoneCapture() {
         activeJob?.cancel()
         val app = getApplication<Application>()
+        if (ListeningStateManager.answerMicActive.value) {
+            ListeningStateManager.stopAnswerSectionListening(app, playStopCue = false)
+        }
         if (BatteryMonitor.shouldPauseBackgroundListening(app)) {
             _voiceCommandFeedback.value = "Battery Saver active: paused background listening at low battery"
         }
@@ -294,14 +314,35 @@ class AnswerEngineViewModel(
                 val factCheckEnabled = ListeningStateManager.factCheckingMode.value
                 val targetLanguage = AppPreferencesManager.aiResponseLanguage.value
 
-                // Check Offline Mode / network availability -> serve from bounded 10-item cache if matched
-                val useOffline = AppPreferencesManager.offlineMode.value || !OfflineResponseCache.isNetworkAvailable(app)
-                val cachedMatch = if (useOffline) OfflineResponseCache.findBestCachedMatch(app, clean) else null
+                // Check Offline Mode / network availability -> serve from persistent offline cache + Room history if matched
+                val strongCachedMatch = withContext(Dispatchers.IO) {
+                    val useOffline = OfflineResponseCache.isOfflineActive(app)
+                    if (!useOffline) {
+                        null
+                    } else {
+                        val localDoubts = repository.getAllDoubtsOnce()
+                        val cachedMatch = OfflineResponseCache.findBestCachedMatch(
+                            app,
+                            clean,
+                            additionalLocalDoubts = localDoubts
+                        )
+                        cachedMatch?.takeIf { match ->
+                            match.query.trim().equals(clean, ignoreCase = true) ||
+                                SemanticSearchHelper.scoreMatch(
+                                    "${match.query} ${match.topic} ${match.quickAnswer}",
+                                    clean
+                                ) >= 5.0
+                        }
+                    }
+                }
 
-                val rawResult = if (cachedMatch != null && cachedMatch.query.equals(clean, ignoreCase = true)) {
-                    cachedMatch.copy(
-                        groundingLabel = "Offline Cache (10-Recent)",
-                        verificationStatus = "Served from Offline Response Cache",
+                val rawResult = if (strongCachedMatch != null) {
+                    val totalCached = withContext(Dispatchers.IO) {
+                        OfflineResponseCache.getAllCachedHistory(app).size.coerceAtLeast(1)
+                    }
+                    strongCachedMatch.copy(
+                        groundingLabel = "Offline Cache ($totalCached Saved)",
+                        verificationStatus = "Served from Offline Answer Cache (No Internet Required)",
                         timestamp = System.currentTimeMillis()
                     )
                 } else {
@@ -311,6 +352,7 @@ class AnswerEngineViewModel(
                         factCheckingMode = factCheckEnabled,
                         capturedViaVoice = capturedViaVoice,
                         responseLanguage = targetLanguage,
+                        explanationDepth = AppPreferencesManager.explanationDepth.value,
                         onPartialText = { partial ->
                             _uiState.value = AnswerEngineUiState.GeneratingAnswer(
                                 query = clean,
@@ -320,11 +362,19 @@ class AnswerEngineViewModel(
                     )
                 }
 
-                val savedResult = persistAnswerResult(rawResult)
-                OfflineResponseCache.cacheResult(app, savedResult)
-                _cachedOfflineResults.value = OfflineResponseCache.getCachedResults(app)
+                val savedResult = if (strongCachedMatch != null) {
+                    rawResult
+                } else {
+                    persistAnswerResult(rawResult)
+                }
+                val updatedQuick = withContext(Dispatchers.IO) {
+                    OfflineResponseCache.cacheResult(app, savedResult)
+                    OfflineResponseCache.getCachedResults(app)
+                }
+                _cachedOfflineResults.value = updatedQuick
                 _followUpParentContext.value = emptyList()
                 _uiState.value = AnswerEngineUiState.Success(savedResult)
+                VibrationHelper.vibrateDoubtDetected(app)
 
                 if (ListeningStateManager.autoReadAloud.value) {
                     TtsManager.speakAnswer(
@@ -338,12 +388,19 @@ class AnswerEngineViewModel(
             } catch (e: Exception) {
                 Log.e(TAG, "AnswerEngine failed to generate answer", e)
                 val app = getApplication<Application>()
-                val offlineFallback = OfflineResponseCache.findBestCachedMatch(app, clean)
+                val offlineFallback = withContext(Dispatchers.IO) {
+                    val localDoubts = runCatching { repository.getAllDoubtsOnce() }.getOrDefault(emptyList())
+                    OfflineResponseCache.findBestCachedMatch(
+                        context = app,
+                        query = clean,
+                        additionalLocalDoubts = localDoubts
+                    )
+                }
                 if (offlineFallback != null) {
                     _uiState.value = AnswerEngineUiState.Success(
                         offlineFallback.copy(
                             groundingLabel = "Offline Cache Fallback",
-                            verificationStatus = "Retrieved from Offline Cache"
+                            verificationStatus = "Retrieved from Offline Answer Cache"
                         )
                     )
                 } else {
@@ -363,6 +420,7 @@ class AnswerEngineViewModel(
                 val existing = repository.getDoubtById(item.doubtId) ?: item.toDoubtItem()
                 val updated = existing.copy(isStarred = !existing.isStarred)
                 repository.updateDoubt(updated)
+                OfflineResponseCache.updateCachedMetadata(getApplication(), item.doubtId, isStarred = updated.isStarred)
                 val current = _uiState.value
                 if (current is AnswerEngineUiState.Success && current.result.doubtId == item.doubtId) {
                     _uiState.value = AnswerEngineUiState.Success(current.result.copy(isStarred = updated.isStarred))
@@ -381,6 +439,7 @@ class AnswerEngineViewModel(
             try {
                 val existing = repository.getDoubtById(item.doubtId) ?: item.toDoubtItem()
                 repository.updateDoubt(existing.copy(customTag = cleanTag))
+                OfflineResponseCache.updateCachedMetadata(getApplication(), item.doubtId, customTag = cleanTag)
                 val current = _uiState.value
                 if (current is AnswerEngineUiState.Success && current.result.doubtId == item.doubtId) {
                     _uiState.value = AnswerEngineUiState.Success(current.result.copy(customTag = cleanTag))
@@ -405,6 +464,7 @@ class AnswerEngineViewModel(
                 withContext(Dispatchers.IO) {
                     val existing = repository.getDoubtById(item.doubtId) ?: item.toDoubtItem()
                     repository.updateDoubt(existing.copy(oneSentenceSummary = summary))
+                    OfflineResponseCache.updateCachedMetadata(getApplication(), item.doubtId, oneSentenceSummary = summary)
                 }
                 val current = _uiState.value
                 if (current is AnswerEngineUiState.Success && current.result.doubtId == item.doubtId) {
@@ -420,19 +480,64 @@ class AnswerEngineViewModel(
         }
     }
 
-    fun deleteHistoryItem(doubtId: Long) {
-        if (doubtId <= 0L) return
+    fun deleteHistoryItem(doubtId: Long, query: String? = null) {
+        val cleanQuery = query?.trim().orEmpty()
+        if (doubtId <= 0L && cleanQuery.isBlank()) return
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                repository.deleteDoubt(doubtId)
+                if (doubtId > 0L) {
+                    repository.deleteDoubt(doubtId)
+                }
+                OfflineResponseCache.removeCachedByDoubtId(getApplication(), doubtId, query = cleanQuery)
+                _cachedOfflineResults.value = OfflineResponseCache.getCachedResults(getApplication())
                 val current = _uiState.value
-                if (current is AnswerEngineUiState.Success && current.result.doubtId == doubtId) {
+                if (current is AnswerEngineUiState.Success &&
+                    ((doubtId > 0L && current.result.doubtId == doubtId) ||
+                        (cleanQuery.isNotBlank() && current.result.query.trim().equals(cleanQuery, ignoreCase = true)))
+                ) {
                     _uiState.value = AnswerEngineUiState.Idle
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "Could not delete history item id=$doubtId: ${e.message}")
             }
         }
+    }
+
+    private fun resolveTranscriptForAnswer(rawTranscript: String): String? {
+        val clean = rawTranscript.trim()
+        if (clean.isBlank()) return null
+        if (AppPreferencesManager.wakeWordEnabled.value) {
+            val wakeMatch = WakeWordDetector.detectWakeNickname(clean, AppPreferencesManager.wakeNickname.value)
+            if (wakeMatch.matched) {
+                val inline = wakeMatch.inlineCommand.trim()
+                if (inline.isBlank()) {
+                    _voiceCommandFeedback.value = "Awakened by \"${wakeMatch.nicknameUsed}\" — ready for your question"
+                    return null
+                }
+                val directive = VoiceCommandProcessor.parseSectionQueryDirective(inline)
+                if (directive != null) {
+                    if (directive.section == VoiceTargetSection.LIVE_SENSE) {
+                        val app = getApplication<Application>()
+                        ListeningStateManager.switchActiveVoiceSection(app, VoiceTargetSection.LIVE_SENSE, startMicNow = true)
+                        ListeningStateManager.onUtteranceFinalized(directive.query, app, isExplicitQuery = true)
+                        return null
+                    }
+                    return directive.query
+                }
+                return inline
+            }
+        }
+        val directive = VoiceCommandProcessor.parseSectionQueryDirective(clean)
+        if (directive != null) {
+            if (directive.section == VoiceTargetSection.LIVE_SENSE) {
+                val app = getApplication<Application>()
+                ListeningStateManager.switchActiveVoiceSection(app, VoiceTargetSection.LIVE_SENSE, startMicNow = true)
+                ListeningStateManager.onUtteranceFinalized(directive.query, app, isExplicitQuery = true)
+                return null
+            }
+            return directive.query
+        }
+        return clean
     }
 
     internal fun tryExecuteVoiceCommand(transcript: String): Boolean {
@@ -445,7 +550,24 @@ class AnswerEngineViewModel(
                     ShareHelper.exportAnswerEngineHistory(app, items, ExportDocumentFormat.PDF)
                     _voiceCommandFeedback.value = "Voice command: Exporting history PDF"
                 } else {
-                    _voiceCommandFeedback.value = "Voice command recognized: No saved history to export yet"
+                    _voiceCommandFeedback.value = "Voice command: Checking saved history for export..."
+                    viewModelScope.launch(Dispatchers.IO) {
+                        val dbDoubts = repository.getAllDoubtsOnce()
+                        val dbSessions = repository.getAllSessionsOnce()
+                        withContext(Dispatchers.Main) {
+                            if (dbDoubts.isNotEmpty() || dbSessions.isNotEmpty()) {
+                                ShareHelper.exportHistoryWithSessionAnalysis(
+                                    context = app,
+                                    sessions = dbSessions,
+                                    doubts = dbDoubts,
+                                    format = ExportDocumentFormat.PDF
+                                )
+                                _voiceCommandFeedback.value = "Voice command: Exporting history PDF"
+                            } else {
+                                _voiceCommandFeedback.value = "Voice command recognized: No saved history to export yet"
+                            }
+                        }
+                    }
                 }
             }
             VoiceCommand.CLEAR_LIST -> {
@@ -469,6 +591,20 @@ class AnswerEngineViewModel(
                 AppPreferencesManager.setThemeMode(app, ThemeMode.HIGH_CONTRAST)
                 _voiceCommandFeedback.value = "Voice command: Switched to High Contrast mode"
             }
+            VoiceCommand.OPEN_LIVE_SENSE -> {
+                ListeningStateManager.switchActiveVoiceSection(app, VoiceTargetSection.LIVE_SENSE, startMicNow = true)
+                _voiceCommandFeedback.value = "Voice command: Switched to Live Sense"
+            }
+            VoiceCommand.OPEN_ANSWERS -> {
+                ListeningStateManager.switchActiveVoiceSection(app, VoiceTargetSection.ANSWERS, startMicNow = false)
+                _voiceCommandFeedback.value = "Voice command: Active section set to Answers"
+            }
+            VoiceCommand.OPEN_HISTORY,
+            VoiceCommand.OPEN_SETTINGS,
+            VoiceCommand.STOP_LISTENING -> {
+                ListeningStateManager.executeVoiceCommand(command, app)
+                _voiceCommandFeedback.value = "Voice command: ${command.description}"
+            }
         }
         runCatching {
             Toast.makeText(app, _voiceCommandFeedback.value.orEmpty(), Toast.LENGTH_SHORT).show()
@@ -481,7 +617,11 @@ class AnswerEngineViewModel(
         activeJob = viewModelScope.launch {
             _uiState.value = AnswerEngineUiState.TranscribingAudio
             try {
-                val transcript = answerEngine.transcribeAudio(wavBytes)
+                val rawTranscript = answerEngine.transcribeAudio(wavBytes)
+                val transcript = resolveTranscriptForAnswer(rawTranscript) ?: run {
+                    _uiState.value = AnswerEngineUiState.Idle
+                    return@launch
+                }
                 _queryInput.value = transcript
                 if (tryExecuteVoiceCommand(transcript)) {
                     _uiState.value = AnswerEngineUiState.Idle
@@ -501,6 +641,7 @@ class AnswerEngineViewModel(
                     factCheckingMode = factCheckEnabled,
                     capturedViaVoice = true,
                     responseLanguage = targetLanguage,
+                    explanationDepth = AppPreferencesManager.explanationDepth.value,
                     onPartialText = { partial ->
                         _uiState.value = AnswerEngineUiState.GeneratingAnswer(
                             query = transcript,
@@ -513,6 +654,7 @@ class AnswerEngineViewModel(
                 _cachedOfflineResults.value = OfflineResponseCache.getCachedResults(app)
                 _followUpParentContext.value = emptyList()
                 _uiState.value = AnswerEngineUiState.Success(savedResult)
+                VibrationHelper.vibrateDoubtDetected(app)
 
                 if (ListeningStateManager.autoReadAloud.value) {
                     TtsManager.speakAnswer(
@@ -525,10 +667,26 @@ class AnswerEngineViewModel(
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Voice audio transcription/answer failed", e)
-                _uiState.value = AnswerEngineUiState.Error(
-                    message = e.localizedMessage ?: "Could not process voice audio.",
-                    lastQuery = _queryInput.value
-                )
+                val app = getApplication<Application>()
+                val lastQ = _queryInput.value.trim()
+                val localDoubts = runCatching { withContext(Dispatchers.IO) { repository.getAllDoubtsOnce() } }
+                    .getOrDefault(emptyList())
+                val offlineFallback = if (lastQ.isNotBlank()) {
+                    OfflineResponseCache.findBestCachedMatch(app, lastQ, additionalLocalDoubts = localDoubts)
+                } else null
+                if (offlineFallback != null) {
+                    _uiState.value = AnswerEngineUiState.Success(
+                        offlineFallback.copy(
+                            groundingLabel = "Offline Cache Fallback",
+                            verificationStatus = "Retrieved from Offline Answer Cache"
+                        )
+                    )
+                } else {
+                    _uiState.value = AnswerEngineUiState.Error(
+                        message = e.localizedMessage ?: "Could not process voice audio.",
+                        lastQuery = _queryInput.value
+                    )
+                }
             }
         }
     }

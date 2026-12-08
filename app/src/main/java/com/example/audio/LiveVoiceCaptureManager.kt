@@ -278,31 +278,45 @@ class LiveVoiceCaptureManager(
             audioRecordJob = ioScope.launch {
                 val readBuffer = ShortArray(2048)
                 val maxRecordingMs = 25_000L
+                val maxPcmBytes = sampleRate * 2 * 25
                 val silenceAutoStopMs = 2_000L
                 val speechStartThreshold = 0.09f
                 val startTimeMs = System.currentTimeMillis()
                 var heardSpeech = false
                 var lastSpeechAtMs = startTimeMs
+                var lastRmsEmitMs = 0L
+                var totalBytesWritten = 0
 
                 while (isActive && isCapturing) {
+                    val readStartMs = System.currentTimeMillis()
                     val readCount = recorder.read(readBuffer, 0, readBuffer.size)
                     if (readCount > 0) {
-                        val pcmBytes = AudioWavEncoder.shortsToLittleEndianBytes(readBuffer, readCount)
-                        synchronized(pcmStream) {
-                            pcmStream.write(pcmBytes)
+                        val remainingBytes = (maxPcmBytes - totalBytesWritten).coerceAtLeast(0)
+                        if (remainingBytes == 0) {
+                            mainHandler.post { finishDirectAudioRecordAndDeliver() }
+                            break
                         }
+                        val pcmBytes = AudioWavEncoder.shortsToLittleEndianBytes(readBuffer, readCount)
+                        val bytesToWrite = pcmBytes.size.coerceAtMost(remainingBytes)
+                        synchronized(pcmStream) {
+                            pcmStream.write(pcmBytes, 0, bytesToWrite)
+                        }
+                        totalBytesWritten += bytesToWrite
                         val level = AudioWavEncoder.computeNormalizedRms(readBuffer, readCount)
-                        mainHandler.post {
-                            if (isCapturing) {
-                                listener.onAudioLevelChanged(level)
+                        val now = System.currentTimeMillis()
+                        if (now - lastRmsEmitMs >= 50L) {
+                            lastRmsEmitMs = now
+                            mainHandler.post {
+                                if (isCapturing) {
+                                    listener.onAudioLevelChanged(level)
+                                }
                             }
                         }
-                        val now = System.currentTimeMillis()
                         if (level >= speechStartThreshold) {
                             heardSpeech = true
                             lastSpeechAtMs = now
                         }
-                        if (now - startTimeMs >= maxRecordingMs) {
+                        if (totalBytesWritten >= maxPcmBytes || now - startTimeMs >= maxRecordingMs) {
                             mainHandler.post { finishDirectAudioRecordAndDeliver() }
                             break
                         }
@@ -310,7 +324,14 @@ class LiveVoiceCaptureManager(
                             mainHandler.post { finishDirectAudioRecordAndDeliver() }
                             break
                         }
-                    } else if (readCount < 0) {
+                        val expectedFrameMs = (readCount * 1000L) / sampleRate.coerceAtLeast(8000)
+                        val readElapsedMs = now - readStartMs
+                        if (readElapsedMs < expectedFrameMs) {
+                            delay((expectedFrameMs - readElapsedMs).coerceAtMost(128L))
+                        }
+                    } else if (readCount == 0) {
+                        delay(20L)
+                    } else {
                         Log.w(TAG, "AudioRecord read returned error code: $readCount")
                         break
                     }
@@ -344,8 +365,12 @@ class LiveVoiceCaptureManager(
             listener.onCaptureError("Recording too short. Hold or speak clearly into the microphone.")
             return
         }
-        val wavBytes = AudioWavEncoder.encodePcm16ToWav(pcmBytes, AudioWavEncoder.DEFAULT_SAMPLE_RATE)
-        listener.onWavAudioReady(wavBytes)
+        ioScope.launch {
+            val wavBytes = AudioWavEncoder.encodePcm16ToWav(pcmBytes, AudioWavEncoder.DEFAULT_SAMPLE_RATE)
+            mainHandler.post {
+                listener.onWavAudioReady(wavBytes)
+            }
+        }
     }
 
     private fun startElapsedTimer() {

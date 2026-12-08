@@ -126,6 +126,8 @@ import java.util.Locale
 fun SessionLogCard(
     session: ConversationSession,
     searchQuery: String = "",
+    linkedDoubts: List<DoubtItem> = emptyList(),
+    onClickDoubtTopic: ((String) -> Unit)? = null,
     availableTags: List<String> = AppPreferencesManager.DEFAULT_TAGS,
     isSelected: Boolean = false,
     onOpenDetail: () -> Unit,
@@ -379,6 +381,84 @@ fun SessionLogCard(
                             ),
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+
+            if (linkedDoubts.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(8.dp))
+                val matchingDoubt = remember(linkedDoubts, searchQuery) {
+                    if (searchQuery.isBlank()) null
+                    else linkedDoubts.firstOrNull { d ->
+                        d.topic.contains(searchQuery, ignoreCase = true) ||
+                            d.doubtSnippet.contains(searchQuery, ignoreCase = true) ||
+                            d.importantConcepts.contains(searchQuery, ignoreCase = true)
+                    }
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                    Text(
+                        text = stringResource(R.string.session_identified_doubts_label),
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            color = AmberWarning,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 10.5.sp
+                        )
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        linkedDoubts.take(3).forEach { doubt ->
+                            val annotatedTopic = remember(doubt.topic, searchQuery, highlightBg, highlightFg) {
+                                SemanticSearchHelper.buildHighlightedAnnotatedString(
+                                    doubt.topic,
+                                    searchQuery,
+                                    highlightBg,
+                                    highlightFg
+                                )
+                            }
+                            Surface(
+                                onClick = { onClickDoubtTopic?.invoke(doubt.topic) },
+                                enabled = onClickDoubtTopic != null,
+                                color = AmberWarning.copy(alpha = 0.14f),
+                                shape = RoundedCornerShape(8.dp),
+                                border = BorderStroke(0.75.dp, AmberWarning.copy(alpha = 0.42f)),
+                                modifier = Modifier.testTag("session_doubt_pill_${session.id}_${doubt.id}")
+                            ) {
+                                Text(
+                                    text = annotatedTopic,
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        color = AmberWarning,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 10.5.sp
+                                    ),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+                    }
+                    if (matchingDoubt != null) {
+                        val previewSnippet = "${stringResource(R.string.session_matched_doubt_prefix)}: \"${matchingDoubt.doubtSnippet}\""
+                        val annotatedMatch = remember(previewSnippet, searchQuery, highlightBg, highlightFg) {
+                            SemanticSearchHelper.buildHighlightedAnnotatedString(
+                                previewSnippet,
+                                searchQuery,
+                                highlightBg,
+                                highlightFg
+                            )
+                        }
+                        Text(
+                            text = annotatedMatch,
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                color = MaterialTheme.colorScheme.onSurface,
+                                fontSize = 11.sp
+                            ),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.testTag("session_matched_doubt_snippet_${session.id}")
                         )
                     }
                 }

@@ -1,20 +1,29 @@
 package com.example.ai
 
+import android.content.Context
 import android.util.Log
 import com.example.data.model.DoubtItem
 import com.example.data.model.VerificationSource
+import com.example.data.repository.GeminiDoubtDetectionRepository
 import com.google.firebase.Firebase
+import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
+import com.google.firebase.ai.type.ThinkingLevel
 import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
+import com.google.firebase.ai.type.thinkingConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 
 private const val TAG = "AnswerEngine"
+private const val PRIMARY_AI_TIMEOUT_MS = 25_000L
+private const val FALLBACK_AI_TIMEOUT_MS = 35_000L
 
 data class AnswerEngineResult(
     val doubtId: Long = 0L,
@@ -134,42 +143,103 @@ class AnswerEngine(
 
     private val audioModel by lazy {
         Firebase.ai.generativeModel(
-            modelName = "gemini-3.8-flash",
-            generationConfig = generationConfig { temperature = 0.0f },
+            modelName = GeminiDoubtDetectionRepository.MODEL_PRIMARY,
+            generationConfig = generationConfig {
+                temperature = 0.0f
+                maxOutputTokens = 4096
+                thinkingConfig = thinkingConfig {
+                    thinkingLevel = ThinkingLevel.LOW
+                }
+            },
             systemInstruction = audioTranscriptionSystemPrompt
         )
     }
 
     private val liteAudioModel by lazy {
         Firebase.ai.generativeModel(
-            modelName = "gemini-3.5-flash-lite",
-            generationConfig = generationConfig { temperature = 0.0f },
+            modelName = GeminiDoubtDetectionRepository.MODEL_FALLBACK,
+            generationConfig = generationConfig {
+                temperature = 0.0f
+                maxOutputTokens = 4096
+                thinkingConfig = thinkingConfig {
+                    thinkingLevel = ThinkingLevel.MINIMAL
+                }
+            },
             systemInstruction = audioTranscriptionSystemPrompt
+        )
+    }
+
+    private val streamingSystemPrompt = content {
+        text(
+            """
+            You are DoubtSense AI, an elite academic and technical tutor.
+            Deliver an immediate, crystal-clear, factually grounded explanation with exact formulas/code,
+            step-by-step reasoning, and a concrete example.
+            End with 3 concise follow-up questions under a line starting with "FOLLOW_UPS:" separated by "|".
+            """.trimIndent()
         )
     }
 
     private val streamingModel by lazy {
         Firebase.ai.generativeModel(
-            modelName = "gemini-3.8-flash",
-            generationConfig = generationConfig { temperature = 0.25f },
-            systemInstruction = content {
-                text(
-                    """
-                    You are DoubtSense AI, an elite academic and technical tutor.
-                    Deliver an immediate, crystal-clear, factually grounded explanation with exact formulas/code,
-                    step-by-step reasoning, and a concrete example.
-                    End with 3 concise follow-up questions under a line starting with "FOLLOW_UPS:" separated by "|".
-                    """.trimIndent()
-                )
-            }
+            modelName = GeminiDoubtDetectionRepository.MODEL_PRIMARY,
+            generationConfig = generationConfig {
+                temperature = 0.25f
+                maxOutputTokens = 4096
+                thinkingConfig = thinkingConfig {
+                    thinkingLevel = ThinkingLevel.LOW
+                }
+            },
+            systemInstruction = streamingSystemPrompt
+        )
+    }
+
+    private val streamingFallbackModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = GeminiDoubtDetectionRepository.MODEL_FALLBACK,
+            generationConfig = generationConfig {
+                temperature = 0.25f
+                maxOutputTokens = 4096
+                thinkingConfig = thinkingConfig {
+                    thinkingLevel = ThinkingLevel.MINIMAL
+                }
+            },
+            systemInstruction = streamingSystemPrompt
         )
     }
 
     private val liteSummaryModel by lazy {
         Firebase.ai.generativeModel(
-            modelName = "gemini-3.5-flash-lite",
-            generationConfig = generationConfig { temperature = 0.2f }
+            modelName = GeminiDoubtDetectionRepository.MODEL_FALLBACK,
+            generationConfig = generationConfig {
+                temperature = 0.2f
+                maxOutputTokens = 1024
+                thinkingConfig = thinkingConfig {
+                    thinkingLevel = ThinkingLevel.MINIMAL
+                }
+            }
         )
+    }
+
+    private suspend fun <T> runWithTransientFailover(
+        primary: GenerativeModel,
+        fallback: GenerativeModel,
+        block: suspend (GenerativeModel) -> T
+    ): T {
+        try {
+            return withTimeout(PRIMARY_AI_TIMEOUT_MS) { block(primary) }
+        } catch (e: TimeoutCancellationException) {
+            currentCoroutineContext().ensureActive()
+            Log.w(TAG, "Primary model timed out after ${PRIMARY_AI_TIMEOUT_MS}ms; falling back", e)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (!GeminiDoubtDetectionRepository.isTransientAiFailure(e)) {
+                throw e
+            }
+            Log.w(TAG, "Primary model hit transient error; falling back: ${e.message}", e)
+        }
+        return withTimeout(FALLBACK_AI_TIMEOUT_MS) { block(fallback) }
     }
 
     /**
@@ -186,29 +256,21 @@ class AnswerEngine(
         }
 
         try {
-            val response = withTimeout(45_000L) {
-                audioModel.generateContent(audioPrompt)
+            val transcript = runWithTransientFailover(audioModel, liteAudioModel) { model ->
+                val buffer = StringBuilder()
+                model.generateContentStream(audioPrompt).collect { chunk ->
+                    val piece = chunk.text
+                    if (!piece.isNullOrEmpty()) {
+                        buffer.append(piece)
+                    }
+                }
+                buffer.toString().trim()
             }
-            val transcript = response.text?.trim().orEmpty()
-            if (transcript.isNotBlank()) return@withContext transcript
-        } catch (e: TimeoutCancellationException) {
-            Log.e(TAG, "Primary Gemini audio transcription timed out", e)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.w(TAG, "Primary Gemini audio transcription failed, trying Flash-Lite: ${e.message}")
-        }
-
-        try {
-            val liteResp = withTimeout(35_000L) {
-                liteAudioModel.generateContent(audioPrompt)
-            }
-            val transcript = liteResp.text?.trim().orEmpty()
             if (transcript.isNotBlank()) return@withContext transcript
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.e(TAG, "Backup Gemini audio transcription failed: ${e.message}", e)
+            Log.e(TAG, "Gemini audio transcription failed: ${e.message}", e)
             throw IllegalStateException("Could not transcribe microphone audio: ${e.localizedMessage ?: "Network unavailable"}")
         }
 
@@ -223,7 +285,9 @@ class AnswerEngine(
         conversationContext: List<String> = emptyList(),
         factCheckingMode: Boolean = true,
         capturedViaVoice: Boolean = false,
-        responseLanguage: String = "English"
+        responseLanguage: String = "English",
+        explanationDepth: String = "Balanced",
+        context: Context? = null
     ): AnswerEngineResult = withContext(Dispatchers.IO) {
         val cleanQuery = query.trim()
         require(cleanQuery.isNotBlank()) { "Please speak or type a question to answer." }
@@ -234,7 +298,9 @@ class AnswerEngine(
                 surroundingContext = conversationContext,
                 factCheckingMode = factCheckingMode,
                 isExplicitDoubtQuery = true,
-                responseLanguage = responseLanguage
+                responseLanguage = responseLanguage,
+                explanationDepth = explanationDepth,
+                context = context
             )
 
         buildAnswerFromAnalysis(
@@ -257,6 +323,7 @@ class AnswerEngine(
         factCheckingMode: Boolean = true,
         capturedViaVoice: Boolean = false,
         responseLanguage: String = "English",
+        explanationDepth: String = "Balanced",
         onPartialText: (String) -> Unit
     ): AnswerEngineResult = withContext(Dispatchers.IO) {
         val cleanQuery = query.trim()
@@ -269,7 +336,8 @@ class AnswerEngine(
                 conversationContext = conversationContext,
                 factCheckingMode = factCheckingMode,
                 capturedViaVoice = capturedViaVoice,
-                responseLanguage = responseLanguage
+                responseLanguage = responseLanguage,
+                explanationDepth = explanationDepth
             )
             emitTextProgressively(result.detailedAnswer, onPartialText)
             return@withContext result
@@ -285,18 +353,27 @@ class AnswerEngine(
         } else {
             ""
         }
+        val depthDirective = when {
+            explanationDepth.equals("Concise", ignoreCase = true) ->
+                "Depth: CONCISE — keep the explanation brief (1-2 crisp sentences plus 3 short takeaways)."
+            explanationDepth.equals("In-Depth", ignoreCase = true) ->
+                "Depth: IN-DEPTH — include core formulas/code, step-by-step derivation, worked example, and key edge cases."
+            else ->
+                "Depth: BALANCED — crisp 2-sentence summary plus clear step-by-step breakdown and worked example."
+        }
         val prompt = """
-            $contextBlock${languageDirective}Question: "$cleanQuery"
+            $contextBlock${languageDirective}$depthDirective
+            Question: "$cleanQuery"
             Provide:
-            1) A crisp 2-sentence direct answer first.
-            2) A clear step-by-step breakdown with a concrete worked example or analogy.
+            1) A crisp direct answer first.
+            2) A clear breakdown with an example/analogy suited to the requested depth.
             3) Finally, on a single trailing line: FOLLOW_UPS: question1 | question2 | question3
         """.trimIndent()
 
-        val accumulated = StringBuilder()
         try {
-            withTimeout(55_000L) {
-                streamingModel.generateContentStream(prompt).collect { chunk ->
+            val fullRaw = runWithTransientFailover(streamingModel, streamingFallbackModel) { model ->
+                val accumulated = StringBuilder()
+                model.generateContentStream(prompt).collect { chunk ->
                     val piece = chunk.text.orEmpty()
                     if (piece.isNotEmpty()) {
                         accumulated.append(piece)
@@ -308,9 +385,9 @@ class AnswerEngine(
                         }
                     }
                 }
+                accumulated.toString().trim()
             }
 
-            val fullRaw = accumulated.toString().trim()
             if (fullRaw.isNotBlank()) {
                 val followUpIndex = fullRaw.lastIndexOf("FOLLOW_UPS:")
                 val mainBody = if (followUpIndex >= 0) {
@@ -409,11 +486,15 @@ class AnswerEngine(
                 ""
             }
             val prompt = "Summarize the following Q&A in exactly ONE concise, clear sentence under 25 words.$langHint\nQuestion: $cleanQuestion\nAnswer: ${cleanAnswer.take(1000)}"
-            val response = withTimeout(20_000L) {
-                liteSummaryModel.generateContent(prompt)
+            val summaryBuilder = StringBuilder()
+            withTimeout(25_000L) {
+                liteSummaryModel.generateContentStream(prompt).collect { chunk ->
+                    val piece = chunk.text
+                    if (!piece.isNullOrEmpty()) summaryBuilder.append(piece)
+                }
             }
-            val generated = response.text?.trim()?.replace("\n", " ")?.trim()
-            if (!generated.isNullOrBlank()) {
+            val generated = summaryBuilder.toString().trim().replace("\n", " ").trim()
+            if (generated.isNotBlank()) {
                 return@withContext generated
             }
         } catch (e: CancellationException) {

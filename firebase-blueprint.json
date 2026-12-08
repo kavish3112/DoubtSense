@@ -235,9 +235,73 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated user profile and synced assistant wake-word nickname preferences.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Firebase Auth UID owning this profile."
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Display name from Google Sign-In profile."
+        },
+        "email": {
+          "type": "string",
+          "description": "Email address associated with the signed-in Google account."
+        },
+        "wakeNickname": {
+          "type": "string",
+          "description": "Custom assistant wake-word nickname chosen by the user."
+        },
+        "preferredVoiceSection": {
+          "type": "string",
+          "enum": ["LIVE_SENSE", "ANSWERS"],
+          "description": "Target screen activated when the user calls their wake nickname."
+        },
+        "wakeWordEnabled": {
+          "type": "boolean",
+          "description": "Whether hands-free nickname wake listener is enabled."
+        },
+        "lockScreenAccessEnabled": {
+          "type": "boolean",
+          "description": "Whether nickname wake activation works over the lock screen."
+        },
+        "updatedAtMillis": {
+          "type": "integer",
+          "description": "Client mutation epoch milliseconds for conflict resolution between local and cloud preferences."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp() on creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp() on mutation."
+        }
+      },
+      "required": [
+        "userId",
+        "wakeNickname",
+        "preferredVoiceSection",
+        "updatedAtMillis",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
+    "/users/{userId}": {
+      "schema": {
+        "$ref": "#/entities/UserProfile"
+      },
+      "description": "Authenticated user profile storing Google account metadata and synced assistant nickname."
+    },
     "/users/{userId}/doubts/{doubtId}": {
       "schema": {
         "$ref": "#/entities/DoubtBackup"

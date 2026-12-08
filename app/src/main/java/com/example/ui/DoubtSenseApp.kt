@@ -42,6 +42,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.flow.flowOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
@@ -52,10 +54,12 @@ import com.example.ai.AnswerEngineResult
 import com.example.data.remote.CloudSyncManager
 import com.example.data.remote.GoogleAuthHelper
 import com.example.service.ListeningStateManager
+import com.example.service.VoiceRouteTarget
 import com.example.ui.screens.AnswerEngineScreen
 import com.example.ui.screens.CategoryDashboardScreen
 import com.example.ui.screens.DashboardScreen
 import com.example.ui.screens.HistoryScreen
+import com.example.ui.screens.RealtimeDoubtHighlightScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.theme.ElectricCyan
 import com.example.ui.theme.Slate950
@@ -63,6 +67,7 @@ import com.example.util.AppPreferencesManager
 import com.example.util.DocumentExportHelper
 import com.example.util.ExportDocumentFormat
 import com.example.util.ShareHelper
+import com.example.util.VoiceTargetSection
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -90,6 +95,8 @@ fun DoubtSenseApp(
     initialDestination: AppDestination? = null,
     shortcutTrigger: Int = 0,
     autoStartVoiceTrigger: Int = 0,
+    wakeWordTrigger: Int = 0,
+    wakeTargetDestination: AppDestination? = null,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -98,25 +105,23 @@ fun DoubtSenseApp(
     var selectedCategoryFilter by remember { mutableStateOf<String?>(null) }
     var selectedTagFilter by remember { mutableStateOf<String?>(null) }
     var showFabExportMenu by remember { mutableStateOf(false) }
+    var showRealtimeHighlighter by remember { mutableStateOf(false) }
     var revisitedAnswerResult by remember { mutableStateOf<AnswerEngineResult?>(null) }
     var revisitTrigger by remember { mutableIntStateOf(0) }
 
-    val conversationHistory by ListeningStateManager.conversationHistory.collectAsState()
-    val latestDoubt by ListeningStateManager.latestDetectedDoubt.collectAsState()
+    val pendingNavRequest by ListeningStateManager.pendingNavigationRequest.collectAsState()
     val repository = remember { ListeningStateManager.getRepository(context) }
-    val recentDoubts by repository.allDoubts.collectAsState(initial = emptyList())
     val autoCloudSyncEnabled by AppPreferencesManager.autoCloudSyncEnabled.collectAsState()
     val offlineMode by AppPreferencesManager.offlineMode.collectAsState()
     val firebaseAuth = remember { CloudSyncManager.resolveFirebaseAuthOrNull() }
-    val observedUser = if (firebaseAuth != null) {
-        GoogleAuthHelper.authStateFlow(firebaseAuth).collectAsState(initial = firebaseAuth.currentUser).value
-    } else {
-        null
+    val authStateFlow = remember(firebaseAuth) {
+        firebaseAuth?.let { GoogleAuthHelper.authStateFlow(it) } ?: flowOf(null)
     }
+    val observedUser by authStateFlow.collectAsStateWithLifecycle(initialValue = firebaseAuth?.currentUser)
     val coroutineScope = rememberCoroutineScope()
 
     LaunchedEffect(Unit) {
-        AppPreferencesManager.init(context)
+        AppPreferencesManager.ensureInitialized(context)
         if (firebaseAuth != null && firebaseAuth.currentUser == null && autoCloudSyncEnabled && !offlineMode) {
             runCatching { GoogleAuthHelper.attemptAutoSignIn(context, firebaseAuth) }
         }
@@ -132,10 +137,14 @@ fun DoubtSenseApp(
         )
     }
 
-    fun currentLiveSessionDoubts() = if (latestDoubt != null) {
-        listOf(latestDoubt!!) + recentDoubts.filter { it.id != latestDoubt!!.id }.take(4)
-    } else {
-        recentDoubts.take(5)
+    suspend fun loadCurrentLiveSessionDoubts(): List<com.example.data.model.DoubtItem> = withContext(Dispatchers.IO) {
+        val latest = ListeningStateManager.latestDetectedDoubt.value
+        val stored = repository.getAllDoubtsOnce()
+        if (latest != null) {
+            listOf(latest) + stored.filter { it.id != latest.id }.take(4)
+        } else {
+            stored.take(5)
+        }
     }
 
     fun currentLiveSessionSnapshot() = listOfNotNull(ListeningStateManager.getLiveSessionAnalysisSnapshot())
@@ -148,8 +157,8 @@ fun DoubtSenseApp(
                 DocumentExportHelper.writeExportToUri(
                     context = context,
                     targetUri = targetUri,
-                    conversationTurns = conversationHistory,
-                    doubts = currentLiveSessionDoubts(),
+                    conversationTurns = ListeningStateManager.conversationHistory.value,
+                    doubts = loadCurrentLiveSessionDoubts(),
                     format = ExportDocumentFormat.STRUCTURED_TEXT,
                     documentTitle = "DoubtSense Live Session & Analysis",
                     sessions = currentLiveSessionSnapshot()
@@ -166,8 +175,8 @@ fun DoubtSenseApp(
                 DocumentExportHelper.writeExportToUri(
                     context = context,
                     targetUri = targetUri,
-                    conversationTurns = conversationHistory,
-                    doubts = currentLiveSessionDoubts(),
+                    conversationTurns = ListeningStateManager.conversationHistory.value,
+                    doubts = loadCurrentLiveSessionDoubts(),
                     format = ExportDocumentFormat.PDF,
                     documentTitle = "DoubtSense Live Session & Analysis",
                     sessions = currentLiveSessionSnapshot()
@@ -199,8 +208,39 @@ fun DoubtSenseApp(
         }
     }
 
-    // BackHandler to return to Live Sense conversation view if in other tabs
-    if (currentDestination != AppDestination.CONVERSATION) {
+    LaunchedEffect(wakeWordTrigger, wakeTargetDestination) {
+        if (wakeWordTrigger > 0) {
+            focusedDoubtId = null
+            selectedCategoryFilter = null
+            currentDestination = wakeTargetDestination ?: if (
+                AppPreferencesManager.preferredVoiceSection.value == VoiceTargetSection.ANSWERS
+            ) {
+                AppDestination.ANSWER_ENGINE
+            } else {
+                AppDestination.CONVERSATION
+            }
+        }
+    }
+
+    LaunchedEffect(pendingNavRequest?.id) {
+        val req = pendingNavRequest ?: return@LaunchedEffect
+        focusedDoubtId = null
+        selectedCategoryFilter = null
+        currentDestination = when (req.target) {
+            VoiceRouteTarget.LIVE_SENSE -> AppDestination.CONVERSATION
+            VoiceRouteTarget.ANSWERS -> AppDestination.ANSWER_ENGINE
+            VoiceRouteTarget.HISTORY -> AppDestination.HISTORY
+            VoiceRouteTarget.SETTINGS -> AppDestination.SETTINGS
+        }
+        ListeningStateManager.consumePendingNavigation(req.id)
+    }
+
+    // BackHandler to exit Real-Time Doubt Highlighter or return to Live Sense conversation view
+    if (showRealtimeHighlighter && currentDestination == AppDestination.CONVERSATION) {
+        BackHandler {
+            showRealtimeHighlighter = false
+        }
+    } else if (currentDestination != AppDestination.CONVERSATION) {
         BackHandler {
             currentDestination = AppDestination.CONVERSATION
         }
@@ -209,7 +249,7 @@ fun DoubtSenseApp(
     Scaffold(
         contentWindowInsets = WindowInsets.safeDrawing,
         floatingActionButton = {
-            if (currentDestination == AppDestination.CONVERSATION) {
+            if (currentDestination == AppDestination.CONVERSATION && !showRealtimeHighlighter) {
                 Box {
                     ExtendedFloatingActionButton(
                         onClick = { showFabExportMenu = true },
@@ -256,58 +296,67 @@ fun DoubtSenseApp(
                             text = { Text("📄 Export Session as PDF") },
                             onClick = {
                                 showFabExportMenu = false
-                                ShareHelper.exportFullConversation(
-                                    context = context,
-                                    conversationTurns = conversationHistory,
-                                    doubts = currentLiveSessionDoubts(),
-                                    format = ExportDocumentFormat.PDF,
-                                    title = "DoubtSense Live Session & Analysis",
-                                    sessions = currentLiveSessionSnapshot()
-                                )
+                                coroutineScope.launch {
+                                    val sessionDoubts = loadCurrentLiveSessionDoubts()
+                                    ShareHelper.exportFullConversation(
+                                        context = context,
+                                        conversationTurns = ListeningStateManager.conversationHistory.value,
+                                        doubts = sessionDoubts,
+                                        format = ExportDocumentFormat.PDF,
+                                        title = "DoubtSense Live Session & Analysis",
+                                        sessions = currentLiveSessionSnapshot()
+                                    )
+                                }
                             }
                         )
                         DropdownMenuItem(
                             text = { Text("🖨️ Print / Save Printable PDF") },
                             onClick = {
                                 showFabExportMenu = false
-                                val sessionDoubts = currentLiveSessionDoubts()
-                                DocumentExportHelper.printPdfDocument(
-                                    context = context,
-                                    conversationTurns = conversationHistory,
-                                    doubts = sessionDoubts,
-                                    documentTitle = "DoubtSense Live Session & Analysis",
-                                    sessions = currentLiveSessionSnapshot()
-                                )
+                                coroutineScope.launch {
+                                    val sessionDoubts = loadCurrentLiveSessionDoubts()
+                                    DocumentExportHelper.printPdfDocument(
+                                        context = context,
+                                        conversationTurns = ListeningStateManager.conversationHistory.value,
+                                        doubts = sessionDoubts,
+                                        documentTitle = "DoubtSense Live Session & Analysis",
+                                        sessions = currentLiveSessionSnapshot()
+                                    )
+                                }
                             }
                         )
                         DropdownMenuItem(
                             text = { Text("📊 Export Session as CSV (.csv)") },
                             onClick = {
                                 showFabExportMenu = false
-                                val sessionDoubts = currentLiveSessionDoubts()
-                                ShareHelper.exportFullConversation(
-                                    context = context,
-                                    conversationTurns = conversationHistory,
-                                    doubts = sessionDoubts,
-                                    format = ExportDocumentFormat.CSV,
-                                    title = "DoubtSense Live Session Digest",
-                                    sessions = currentLiveSessionSnapshot()
-                                )
+                                coroutineScope.launch {
+                                    val sessionDoubts = loadCurrentLiveSessionDoubts()
+                                    ShareHelper.exportFullConversation(
+                                        context = context,
+                                        conversationTurns = ListeningStateManager.conversationHistory.value,
+                                        doubts = sessionDoubts,
+                                        format = ExportDocumentFormat.CSV,
+                                        title = "DoubtSense Live Session Digest",
+                                        sessions = currentLiveSessionSnapshot()
+                                    )
+                                }
                             }
                         )
                         DropdownMenuItem(
                             text = { Text("📝 Export as Structured Text (.txt)") },
                             onClick = {
                                 showFabExportMenu = false
-                                val sessionDoubts = currentLiveSessionDoubts()
-                                ShareHelper.exportFullConversation(
-                                    context = context,
-                                    conversationTurns = conversationHistory,
-                                    doubts = sessionDoubts,
-                                    format = ExportDocumentFormat.STRUCTURED_TEXT,
-                                    title = "DoubtSense Live Session & Analysis",
-                                    sessions = currentLiveSessionSnapshot()
-                                )
+                                coroutineScope.launch {
+                                    val sessionDoubts = loadCurrentLiveSessionDoubts()
+                                    ShareHelper.exportFullConversation(
+                                        context = context,
+                                        conversationTurns = ListeningStateManager.conversationHistory.value,
+                                        doubts = sessionDoubts,
+                                        format = ExportDocumentFormat.STRUCTURED_TEXT,
+                                        title = "DoubtSense Live Session & Analysis",
+                                        sessions = currentLiveSessionSnapshot()
+                                    )
+                                }
                             }
                         )
                     }
@@ -327,6 +376,7 @@ fun DoubtSenseApp(
                     NavigationBarItem(
                         selected = isSelected,
                         onClick = {
+                            showRealtimeHighlighter = false
                             if (destination != AppDestination.HISTORY) {
                                 selectedCategoryFilter = null
                                 selectedTagFilter = null
@@ -369,11 +419,23 @@ fun DoubtSenseApp(
         ) { destination ->
             when (destination) {
                 AppDestination.CONVERSATION -> {
-                    DashboardScreen(
-                        onNavigateToHistory = {
-                            currentDestination = AppDestination.HISTORY
-                        }
-                    )
+                    if (showRealtimeHighlighter) {
+                        RealtimeDoubtHighlightScreen(
+                            onBack = { showRealtimeHighlighter = false }
+                        )
+                    } else {
+                        DashboardScreen(
+                            onNavigateToHistory = {
+                                currentDestination = AppDestination.HISTORY
+                            },
+                            onNavigateToSettings = {
+                                currentDestination = AppDestination.SETTINGS
+                            },
+                            onOpenRealtimeHighlighter = {
+                                showRealtimeHighlighter = true
+                            }
+                        )
+                    }
                 }
                 AppDestination.ANSWER_ENGINE -> {
                     AnswerEngineScreen(

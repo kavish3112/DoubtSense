@@ -1,6 +1,7 @@
 package com.example.util
 
 import android.Manifest
+import android.app.ActivityOptions
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -19,7 +20,9 @@ object NotificationHelper {
     const val CHANNEL_LISTENING_ID = "doubtsense_listening_channel"
     const val CHANNEL_ANSWERS_ID = "doubtsense_answers_channel"
     const val CHANNEL_EXPORT_REMINDERS_ID = "doubtsense_export_reminders_channel"
+    const val CHANNEL_WAKE_ACTIVATION_ID = "doubtsense_wake_channel"
     const val NOTIFICATION_LISTENING_ID = 1001
+    const val NOTIFICATION_WAKE_WORD_ID = 1002
     const val NOTIFICATION_ANSWER_BASE_ID = 2000
     const val NOTIFICATION_EXPORT_REMINDER_ID = 3001
 
@@ -61,19 +64,37 @@ object NotificationHelper {
                 setShowBadge(true)
             }
 
+            val wakeChannel = NotificationChannel(
+                CHANNEL_WAKE_ACTIVATION_ID,
+                "DoubtSense Voice Wake Activation",
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = "Alerts and opens DoubtSense when you call its custom nickname"
+                enableVibration(true)
+                setShowBadge(true)
+            }
+
             manager.createNotificationChannel(listeningChannel)
             manager.createNotificationChannel(answersChannel)
             manager.createNotificationChannel(exportRemindersChannel)
+            manager.createNotificationChannel(wakeChannel)
         }
     }
 
     fun buildListeningNotification(
         context: Context,
         isPaused: Boolean,
-        transcriptSnippet: String? = null
+        transcriptSnippet: String? = null,
+        wakeNickname: String? = null,
+        isWakeStandbyOnly: Boolean = false,
+        targetSection: VoiceTargetSection = VoiceTargetSection.LIVE_SENSE,
+        isPowerSaverIdleThrottled: Boolean = false
     ): Notification {
         val launchIntent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            if (targetSection == VoiceTargetSection.ANSWERS) {
+                putExtra(MainActivity.EXTRA_SHORTCUT_ACTION, MainActivity.ACTION_SHORTCUT_NEW_DOUBT)
+            }
         }
         val pendingIntent = PendingIntent.getActivity(
             context,
@@ -102,27 +123,106 @@ object NotificationHelper {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val statusText = if (isPaused) {
-            "Listening paused. Tap Resume to continue monitoring."
-        } else if (!transcriptSnippet.isNullOrBlank()) {
-            "Hearing: \"$transcriptSnippet\""
+        val cleanNick = wakeNickname?.trim().orEmpty()
+        val lockNote = if (AppPreferencesManager.lockScreenAccessEnabled.value) {
+            " (works even when locked)"
         } else {
-            "Actively listening for doubts in conversation..."
+            ""
+        }
+        val powerNote = if (isPowerSaverIdleThrottled) " • Power Saver Idle" else ""
+        val statusText = when {
+            isPaused -> "Listening paused. Tap Resume to continue monitoring."
+            !transcriptSnippet.isNullOrBlank() -> "Hearing: \"$transcriptSnippet\""
+            isWakeStandbyOnly && cleanNick.isNotBlank() ->
+                "Wake standby (${targetSection.label}) — say \"$cleanNick\" anytime$lockNote$powerNote."
+            targetSection == VoiceTargetSection.ANSWERS && cleanNick.isNotBlank() ->
+                "Answer mic active — speak doubts or call \"$cleanNick\"$lockNote$powerNote."
+            targetSection == VoiceTargetSection.ANSWERS ->
+                "Answer mic active — speak your doubt anytime$lockNote$powerNote."
+            cleanNick.isNotBlank() ->
+                "Live Sense active — listening for doubts & \"$cleanNick\"$lockNote$powerNote."
+            else -> "Live Sense actively listening for doubts$lockNote$powerNote..."
         }
 
         val toggleTitle = if (isPaused) "Resume" else "Pause"
+        val titleText = when {
+            isPaused -> "DoubtSense: Paused"
+            isWakeStandbyOnly && cleanNick.isNotBlank() ->
+                if (isPowerSaverIdleThrottled) "DoubtSense Wake Power Saver (\"$cleanNick\")"
+                else "DoubtSense Wake Ready (\"$cleanNick\")"
+            targetSection == VoiceTargetSection.ANSWERS -> "DoubtSense: Answers Mic Active"
+            else -> "DoubtSense: Live Sense Listening"
+        }
 
         return NotificationCompat.Builder(context, CHANNEL_LISTENING_ID)
             .setSmallIcon(R.drawable.doubtsense_logo)
-            .setContentTitle(if (isPaused) "DoubtSense: Paused" else "DoubtSense: Listening")
+            .setContentTitle(titleText)
             .setContentText(statusText)
             .setStyle(NotificationCompat.BigTextStyle().bigText(statusText))
             .setContentIntent(pendingIntent)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setOngoing(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .addAction(0, toggleTitle, togglePending)
             .addAction(0, "Stop", stopPending)
             .build()
+    }
+
+    fun showWakeWordActivatedNotification(
+        context: Context,
+        nickname: String,
+        inlineCommand: String,
+        launchIntent: Intent,
+        targetSection: VoiceTargetSection = VoiceTargetSection.LIVE_SENSE,
+        useFullScreenIntent: Boolean = false
+    ) {
+        createNotificationChannels(context)
+        val pendingIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            @Suppress("DEPRECATION")
+            val options = ActivityOptions.makeBasic().apply {
+                setPendingIntentCreatorBackgroundActivityStartMode(
+                    ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
+                )
+            }
+            PendingIntent.getActivity(
+                context,
+                NOTIFICATION_WAKE_WORD_ID,
+                launchIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                options.toBundle()
+            )
+        } else {
+            PendingIntent.getActivity(
+                context,
+                NOTIFICATION_WAKE_WORD_ID,
+                launchIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+        }
+
+        val body = if (inlineCommand.isNotBlank()) {
+            "[${targetSection.label}] Answering: \"$inlineCommand\""
+        } else {
+            "DoubtSense (${targetSection.label}) is awake and ready for your question."
+        }
+
+        val builder = NotificationCompat.Builder(context, CHANNEL_WAKE_ACTIVATION_ID)
+            .setSmallIcon(R.drawable.doubtsense_logo)
+            .setContentTitle("Awakened by \"$nickname\"")
+            .setContentText(body)
+            .setContentIntent(pendingIntent)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setAutoCancel(true)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+
+        if (useFullScreenIntent) {
+            builder
+                .setCategory(NotificationCompat.CATEGORY_CALL)
+                .setFullScreenIntent(pendingIntent, true)
+        }
+
+        val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        manager.notify(NOTIFICATION_WAKE_WORD_ID, builder.build())
     }
 
     fun showDoubtAnswerNotification(

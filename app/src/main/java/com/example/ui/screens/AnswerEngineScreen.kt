@@ -58,9 +58,11 @@ import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Language
+import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.Print
+import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Stop
@@ -83,13 +85,17 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -103,6 +109,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
@@ -123,6 +130,8 @@ import com.example.service.ListeningStateManager
 import com.example.ui.components.AnswerEngineResultCard
 import com.example.ui.components.AnswerHistoryItemCard
 import com.example.ui.components.SwipeToDeleteContainer
+import com.example.ui.components.WakeWordLiveBadge
+import com.example.ui.components.WakeWordPulseOrb
 import com.example.ui.components.WaveformVisualizer
 import com.example.ui.theme.AmberWarning
 import com.example.ui.theme.ElectricCyan
@@ -139,6 +148,10 @@ import com.example.util.ExportDocumentFormat
 import com.example.util.ListeningCaptureMode
 import com.example.util.SemanticSearchHelper
 import com.example.util.ShareHelper
+import com.example.util.VoiceTargetSection
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 fun AnswerEngineScreen(
@@ -160,20 +173,50 @@ fun AnswerEngineScreen(
     val batterySaverPref by viewModel.batterySaverMode.collectAsStateWithLifecycle()
     val offlineModePref by viewModel.offlineMode.collectAsStateWithLifecycle()
     val cachedOfflineResults by viewModel.cachedOfflineResults.collectAsStateWithLifecycle()
+    val fullOfflineHistory by viewModel.fullOfflineHistory.collectAsStateWithLifecycle()
     val summarizingIds by viewModel.summarizingItemIds.collectAsStateWithLifecycle()
     val availableTags by AppPreferencesManager.customTags.collectAsStateWithLifecycle()
+    val answerMicActive by ListeningStateManager.answerMicActive.collectAsStateWithLifecycle()
+    val pendingAnswerQuery by ListeningStateManager.pendingAnswerQuery.collectAsStateWithLifecycle()
+    val activeMicSection by ListeningStateManager.activeMicSection.collectAsStateWithLifecycle()
+    val preferredVoiceSection by AppPreferencesManager.preferredVoiceSection.collectAsStateWithLifecycle()
+    val wakeNickname by AppPreferencesManager.wakeNickname.collectAsStateWithLifecycle()
+    val wakeWordEnabled by AppPreferencesManager.wakeWordEnabled.collectAsStateWithLifecycle()
+    val lockScreenAccessEnabled by AppPreferencesManager.lockScreenAccessEnabled.collectAsStateWithLifecycle()
+    val powerSaverPref by AppPreferencesManager.powerSaverMode.collectAsStateWithLifecycle()
+    val wakePowerPolicy by ListeningStateManager.wakePowerPolicy.collectAsStateWithLifecycle()
 
     var pendingDeleteItem by remember { mutableStateOf<AnswerEngineResult?>(null) }
     var historySearchQuery by remember { mutableStateOf("") }
     var recentOnly7Days by remember { mutableStateOf(false) }
     var selectedTagFilter by remember { mutableStateOf<String?>(null) }
     var showLanguageMenu by remember { mutableStateOf(false) }
+    var pendingContinuousMicPermission by remember { mutableStateOf(false) }
+    var batteryStatus by remember {
+        mutableStateOf(
+            com.example.util.DeviceBatteryStatus(
+                levelPercent = 100,
+                isPowerSaveMode = false,
+                isLowBattery = false
+            )
+        )
+    }
+    var isNetworkConnected by remember { mutableStateOf(true) }
+    val coroutineScope = rememberCoroutineScope()
 
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 viewModel.clearPermissionErrorIfGranted()
+                ListeningStateManager.refreshWakePowerPolicy(context)
+                coroutineScope.launch {
+                    val (bStatus, connected) = withContext(Dispatchers.IO) {
+                        BatteryMonitor.getBatteryStatus(context) to OfflineResponseCache.isNetworkAvailable(context)
+                    }
+                    batteryStatus = bStatus
+                    isNetworkConnected = connected
+                }
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -184,13 +227,34 @@ fun AnswerEngineScreen(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (granted) {
-            viewModel.startMicrophoneCapture()
+            if (pendingContinuousMicPermission) {
+                pendingContinuousMicPermission = false
+                ListeningStateManager.startAnswerSectionListening(context)
+            } else {
+                viewModel.startMicrophoneCapture()
+            }
         } else {
+            pendingContinuousMicPermission = false
             val showRationale = findActivityFromContext(context)?.let {
                 ActivityCompat.shouldShowRequestPermissionRationale(it, Manifest.permission.RECORD_AUDIO)
             } ?: true
             viewModel.onPermissionDenied(permanentlyDenied = !showRationale)
         }
+    }
+
+    LaunchedEffect(Unit) {
+        val (bStatus, connected) = withContext(Dispatchers.IO) {
+            OfflineResponseCache.getAllCachedHistory(context)
+            BatteryMonitor.getBatteryStatus(context) to OfflineResponseCache.isNetworkAvailable(context)
+        }
+        batteryStatus = bStatus
+        isNetworkConnected = connected
+    }
+
+    LaunchedEffect(pendingAnswerQuery?.id) {
+        val req = pendingAnswerQuery ?: return@LaunchedEffect
+        ListeningStateManager.consumePendingAnswerQuery(req.id)
+        viewModel.submitQueryToAnswerEngine(req.query, capturedViaVoice = req.capturedViaVoice)
     }
 
     LaunchedEffect(autoStartVoiceTrigger) {
@@ -203,8 +267,10 @@ fun AnswerEngineScreen(
         }
     }
 
-    val batteryStatus = remember(batterySaverPref) { BatteryMonitor.getBatteryStatus(context) }
-    val batterySaverActive = batterySaverPref && (batteryStatus.isLowBattery || batteryStatus.isPowerSaveMode || batterySaverPref)
+    val batterySaverActive = batterySaverPref ||
+        powerSaverPref ||
+        wakePowerPolicy.isPowerSaverThrottled ||
+        batteryStatus.isPowerSaveMode
     val isListening = uiState is AnswerEngineUiState.Listening
     val isBusy = uiState is AnswerEngineUiState.TranscribingAudio || uiState is AnswerEngineUiState.GeneratingAnswer
     val streamingState = uiState as? AnswerEngineUiState.GeneratingAnswer
@@ -214,26 +280,6 @@ fun AnswerEngineScreen(
         targetValue = if (isListening) 1f + (liveLevel * 0.25f) else 1f,
         animationSpec = tween(durationMillis = if (batterySaverActive) 260 else 120),
         label = "mic_orb_pulse"
-    )
-    val orbTransition = rememberInfiniteTransition(label = "mic_ripple_rings")
-    val ringDuration = if (batterySaverActive) 2800 else 1300
-    val ring1Progress by orbTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = ringDuration, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "mic_ring_1"
-    )
-    val ring2Progress by orbTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = ringDuration, delayMillis = ringDuration / 2, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "mic_ring_2"
     )
 
     val quickQuestions = remember {
@@ -267,10 +313,23 @@ fun AnswerEngineScreen(
     }
 
     val activeResult = (uiState as? AnswerEngineUiState.Success)?.result
-    val sourceHistory = remember(recentAnswers, cachedOfflineResults, offlineModePref) {
-        if (recentAnswers.isNotEmpty()) recentAnswers
-        else if (offlineModePref) cachedOfflineResults
-        else emptyList()
+    val isDeviceOffline = offlineModePref || !isNetworkConnected
+    val sourceHistory = remember(recentAnswers, fullOfflineHistory, cachedOfflineResults, isDeviceOffline) {
+        val offlinePool = (fullOfflineHistory + cachedOfflineResults)
+            .distinctBy { it.query.trim().lowercase().ifBlank { "id:${it.doubtId}" } }
+        when {
+            recentAnswers.isNotEmpty() && !isDeviceOffline -> recentAnswers
+            recentAnswers.isNotEmpty() -> {
+                val seenQueries = recentAnswers.map { it.query.trim().lowercase() }.toHashSet()
+                val seenIds = recentAnswers.mapNotNull { it.doubtId.takeIf { id -> id > 0L } }.toHashSet()
+                recentAnswers + offlinePool.filter { cached ->
+                    val qKey = cached.query.trim().lowercase()
+                    (cached.doubtId <= 0L || cached.doubtId !in seenIds) && qKey !in seenQueries
+                }
+            }
+            offlinePool.isNotEmpty() -> offlinePool
+            else -> emptyList()
+        }
     }
 
     val filteredHistoryItems = remember(
@@ -359,6 +418,25 @@ fun AnswerEngineScreen(
                                     fontSize = 11.5.sp
                                 )
                             )
+                            if (powerSaverPref || wakePowerPolicy.isPowerSaverThrottled) {
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = EmeraldSuccess.copy(alpha = 0.16f),
+                                    border = BorderStroke(1.dp, EmeraldSuccess.copy(alpha = 0.45f)),
+                                    modifier = Modifier.testTag("answer_power_saver_badge")
+                                ) {
+                                    Text(
+                                        text = "${stringResource(R.string.power_saver_badge_label)} • ${wakePowerPolicy.effectiveSensitivity.label}",
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            color = EmeraldSuccess,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 10.sp
+                                        ),
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                    )
+                                }
+                            }
                         }
                     }
 
@@ -378,11 +456,14 @@ fun AnswerEngineScreen(
                                 )
                             }
                         }
-                        if (offlineModePref || !OfflineResponseCache.isNetworkAvailable(context)) {
+                        if (isDeviceOffline) {
+                            val totalCachedCount = maxOf(fullOfflineHistory.size, cachedOfflineResults.size)
                             Surface(
                                 shape = RoundedCornerShape(10.dp),
                                 color = NeonViolet.copy(alpha = 0.18f),
-                                modifier = Modifier.testTag("offline_mode_badge")
+                                modifier = Modifier
+                                    .semantics(mergeDescendants = true) {}
+                                    .testTag("offline_mode_badge")
                             ) {
                                 Row(
                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
@@ -396,7 +477,7 @@ fun AnswerEngineScreen(
                                     )
                                     Spacer(modifier = Modifier.width(4.dp))
                                     Text(
-                                        text = "${cachedOfflineResults.size}/10",
+                                        text = "$totalCachedCount cached",
                                         style = MaterialTheme.typography.labelSmall.copy(
                                             color = NeonViolet,
                                             fontWeight = FontWeight.Bold
@@ -510,34 +591,18 @@ fun AnswerEngineScreen(
                             contentAlignment = Alignment.Center
                         ) {
                             if (isListening) {
-                                Canvas(
-                                    modifier = Modifier
-                                        .size(124.dp)
-                                        .testTag("answer_engine_pulse_rings")
-                                ) {
-                                    val minR = 40.dp.toPx()
-                                    val maxR = size.minDimension / 2f
-                                    val r1 = minR + (maxR - minR) * ring1Progress
-                                    val r2 = minR + (maxR - minR) * ring2Progress
-                                    drawCircle(
-                                        color = RoseError.copy(alpha = (1f - ring1Progress) * 0.55f),
-                                        radius = r1,
-                                        style = Stroke(width = 2.5.dp.toPx())
-                                    )
-                                    drawCircle(
-                                        color = ElectricCyan.copy(alpha = (1f - ring2Progress) * 0.5f),
-                                        radius = r2,
-                                        style = Stroke(width = 2.dp.toPx())
-                                    )
-                                }
+                                AnswerMicPulseRings(batterySaverActive = batterySaverActive)
                             }
                             Box(
                                 modifier = Modifier
                                     .size(106.dp)
                                     .clip(CircleShape)
                                     .background(
-                                        if (isListening) RoseError.copy(alpha = 0.18f)
-                                        else ElectricCyan.copy(alpha = 0.14f)
+                                        when {
+                                            isListening -> RoseError.copy(alpha = 0.18f)
+                                            answerMicActive -> EmeraldSuccess.copy(alpha = 0.18f)
+                                            else -> ElectricCyan.copy(alpha = 0.14f)
+                                        }
                                     )
                             )
                             Button(
@@ -545,10 +610,17 @@ fun AnswerEngineScreen(
                                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                     if (isListening) {
                                         viewModel.stopMicrophoneAndAnswer()
+                                    } else if (answerMicActive) {
+                                        ListeningStateManager.stopAnswerSectionListening(context)
                                     } else if (!isBusy) {
                                         if (viewModel.hasRecordPermission()) {
-                                            viewModel.startMicrophoneCapture()
+                                            if (listeningCaptureMode == ListeningCaptureMode.CONTINUOUS_LISTENING) {
+                                                ListeningStateManager.startAnswerSectionListening(context)
+                                            } else {
+                                                viewModel.startMicrophoneCapture()
+                                            }
                                         } else {
+                                            pendingContinuousMicPermission = listeningCaptureMode == ListeningCaptureMode.CONTINUOUS_LISTENING
                                             audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                                         }
                                     }
@@ -556,7 +628,11 @@ fun AnswerEngineScreen(
                                 enabled = !isBusy,
                                 shape = CircleShape,
                                 colors = ButtonDefaults.buttonColors(
-                                    containerColor = if (isListening) RoseError else ElectricCyan,
+                                    containerColor = when {
+                                        isListening -> RoseError
+                                        answerMicActive -> EmeraldSuccess
+                                        else -> ElectricCyan
+                                    },
                                     contentColor = if (isListening) Color.White else Slate950
                                 ),
                                 modifier = Modifier
@@ -571,8 +647,12 @@ fun AnswerEngineScreen(
                                     )
                                 } else {
                                     Icon(
-                                        imageVector = if (isListening) Icons.Default.Stop else Icons.Default.Mic,
-                                        contentDescription = if (isListening) "Stop recording and generate answer" else "Tap to capture live audio question",
+                                        imageVector = if (isListening || answerMicActive) Icons.Default.Stop else Icons.Default.Mic,
+                                        contentDescription = when {
+                                            isListening -> "Stop recording and generate answer"
+                                            answerMicActive -> "Stop continuous lock-screen Answer mic"
+                                            else -> "Tap to capture live audio question"
+                                        },
                                         modifier = Modifier.size(34.dp)
                                     )
                                 }
@@ -595,6 +675,13 @@ fun AnswerEngineScreen(
                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
                                 )
                             }
+                        }
+
+                        AnimatedVisibility(visible = !isListening && answerMicActive) {
+                            AnswerLockscreenVisualizer(
+                                batterySaverActive = batterySaverActive,
+                                wakeNickname = wakeNickname
+                            )
                         }
 
                         when (val state = uiState) {
@@ -834,6 +921,189 @@ fun AnswerEngineScreen(
                                 }
                             }
                         }
+
+                        // Always-On / Lock-Screen Answer Mic Toggle & Section Choice
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = if (answerMicActive) EmeraldSuccess.copy(alpha = 0.13f) else MaterialTheme.colorScheme.surfaceVariant,
+                            border = BorderStroke(
+                                1.dp,
+                                if (answerMicActive) EmeraldSuccess.copy(alpha = 0.58f) else MaterialTheme.colorScheme.outline.copy(alpha = 0.38f)
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("answer_lockscreen_mic_card")
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        WakeWordPulseOrb(
+                                            isListening = answerMicActive,
+                                            batterySaverActive = batterySaverActive,
+                                            orbSize = 32.dp
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                Text(
+                                                    text = stringResource(R.string.answer_lockscreen_mic_title),
+                                                    style = MaterialTheme.typography.labelMedium.copy(
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = if (answerMicActive) EmeraldSuccess else MaterialTheme.colorScheme.onSurface
+                                                    ),
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.weight(1f, fill = false)
+                                                )
+                                                WakeWordLiveBadge(
+                                                    isListening = answerMicActive,
+                                                    batterySaverActive = batterySaverActive
+                                                )
+                                            }
+                                            Text(
+                                                text = if (answerMicActive) {
+                                                    buildString {
+                                                        append("Mic active even when phone is locked • Say \"$wakeNickname\" or ask directly")
+                                                        if (powerSaverPref || wakePowerPolicy.isPowerSaverThrottled) {
+                                                            append(" (${wakePowerPolicy.effectiveSensitivity.label})")
+                                                        }
+                                                    }
+                                                } else {
+                                                    stringResource(R.string.answer_lockscreen_mic_subtitle)
+                                                },
+                                                style = MaterialTheme.typography.bodySmall.copy(
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    fontSize = 10.5.sp
+                                                )
+                                            )
+                                        }
+                                    }
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Switch(
+                                        checked = answerMicActive,
+                                        onCheckedChange = { enable ->
+                                            if (enable) {
+                                                if (viewModel.hasRecordPermission()) {
+                                                    ListeningStateManager.startAnswerSectionListening(context)
+                                                } else {
+                                                    pendingContinuousMicPermission = true
+                                                    audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                                }
+                                            } else {
+                                                ListeningStateManager.stopAnswerSectionListening(context)
+                                            }
+                                        },
+                                        colors = SwitchDefaults.colors(checkedThumbColor = EmeraldSuccess),
+                                        modifier = Modifier.testTag("answer_continuous_mic_switch")
+                                    )
+                                }
+
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("answer_section_choice_row"),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.answer_mic_section_choice_label),
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    )
+                                    val selectedSection = if (answerMicActive) VoiceTargetSection.ANSWERS else preferredVoiceSection
+                                    FilterChip(
+                                        selected = selectedSection == VoiceTargetSection.ANSWERS,
+                                        onClick = {
+                                            ListeningStateManager.switchActiveVoiceSection(
+                                                context,
+                                                VoiceTargetSection.ANSWERS,
+                                                startMicNow = false
+                                            )
+                                        },
+                                        label = { Text(stringResource(R.string.section_answers), fontSize = 11.sp) },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = EmeraldSuccess.copy(alpha = 0.2f),
+                                            selectedLabelColor = EmeraldSuccess
+                                        ),
+                                        modifier = Modifier
+                                            .minimumInteractiveComponentSize()
+                                            .testTag("answer_target_answers_chip")
+                                    )
+                                    FilterChip(
+                                        selected = selectedSection == VoiceTargetSection.LIVE_SENSE,
+                                        onClick = {
+                                            ListeningStateManager.switchActiveVoiceSection(
+                                                context,
+                                                VoiceTargetSection.LIVE_SENSE,
+                                                startMicNow = answerMicActive
+                                            )
+                                        },
+                                        label = { Text(stringResource(R.string.section_live_sense), fontSize = 11.sp) },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = ElectricCyan.copy(alpha = 0.2f),
+                                            selectedLabelColor = ElectricCyan
+                                        ),
+                                        modifier = Modifier
+                                            .minimumInteractiveComponentSize()
+                                            .testTag("answer_target_live_sense_chip")
+                                    )
+                                }
+
+                                if (answerMicActive) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Surface(
+                                            shape = RoundedCornerShape(8.dp),
+                                            color = EmeraldSuccess.copy(alpha = 0.18f),
+                                            modifier = Modifier.testTag("answer_lockscreen_active_badge")
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Default.LockOpen,
+                                                    contentDescription = null,
+                                                    tint = EmeraldSuccess,
+                                                    modifier = Modifier.size(12.dp)
+                                                )
+                                                Text(
+                                                    text = if (lockScreenAccessEnabled) {
+                                                        stringResource(R.string.answer_lockscreen_active_badge)
+                                                    } else {
+                                                        "CONTINUOUS ANSWER MIC ON"
+                                                    },
+                                                    style = MaterialTheme.typography.labelSmall.copy(
+                                                        color = EmeraldSuccess,
+                                                        fontWeight = FontWeight.Bold,
+                                                        fontSize = 10.sp
+                                                    )
+                                                )
+                                            }
+                                        }
+                                        AnswerLockscreenLiveTranscript(modifier = Modifier.weight(1f))
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -961,11 +1231,11 @@ fun AnswerEngineScreen(
                         Box {
                             OutlinedButton(
                                 onClick = { showHistoryExportMenu = true },
-                                enabled = recentAnswers.isNotEmpty(),
+                                enabled = sourceHistory.isNotEmpty(),
                                 shape = RoundedCornerShape(12.dp),
                                 border = BorderStroke(
                                     1.dp,
-                                    if (recentAnswers.isNotEmpty()) ElectricCyan.copy(alpha = 0.5f) else MaterialTheme.colorScheme.outline
+                                    if (sourceHistory.isNotEmpty()) ElectricCyan.copy(alpha = 0.5f) else MaterialTheme.colorScheme.outline
                                 ),
                                 modifier = Modifier
                                     .heightIn(min = 48.dp)
@@ -974,7 +1244,7 @@ fun AnswerEngineScreen(
                                 Icon(
                                     imageVector = Icons.Default.Share,
                                     contentDescription = stringResource(R.string.cd_export_history),
-                                    tint = if (recentAnswers.isNotEmpty()) ElectricCyan else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    tint = if (sourceHistory.isNotEmpty()) ElectricCyan else MaterialTheme.colorScheme.onSurfaceVariant,
                                     modifier = Modifier.size(16.dp)
                                 )
                                 Spacer(modifier = Modifier.width(6.dp))
@@ -982,7 +1252,7 @@ fun AnswerEngineScreen(
                                     text = stringResource(R.string.action_export_history),
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.SemiBold,
-                                    color = if (recentAnswers.isNotEmpty()) ElectricCyan else MaterialTheme.colorScheme.onSurfaceVariant
+                                    color = if (sourceHistory.isNotEmpty()) ElectricCyan else MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
 
@@ -995,7 +1265,7 @@ fun AnswerEngineScreen(
                                     leadingIcon = { Icon(Icons.Default.Description, contentDescription = null, tint = ElectricCyan) },
                                     onClick = {
                                         showHistoryExportMenu = false
-                                        ShareHelper.exportAnswerEngineHistory(context, recentAnswers, ExportDocumentFormat.STRUCTURED_TEXT)
+                                        ShareHelper.exportAnswerEngineHistory(context, sourceHistory, ExportDocumentFormat.STRUCTURED_TEXT)
                                     },
                                     modifier = Modifier.testTag("answer_engine_export_txt")
                                 )
@@ -1004,7 +1274,7 @@ fun AnswerEngineScreen(
                                     leadingIcon = { Icon(Icons.Default.PictureAsPdf, contentDescription = null, tint = NeonViolet) },
                                     onClick = {
                                         showHistoryExportMenu = false
-                                        ShareHelper.exportAnswerEngineHistory(context, recentAnswers, ExportDocumentFormat.PDF)
+                                        ShareHelper.exportAnswerEngineHistory(context, sourceHistory, ExportDocumentFormat.PDF)
                                     },
                                     modifier = Modifier.testTag("answer_engine_export_pdf")
                                 )
@@ -1013,7 +1283,7 @@ fun AnswerEngineScreen(
                                     leadingIcon = { Icon(Icons.Default.TableChart, contentDescription = null, tint = EmeraldSuccess) },
                                     onClick = {
                                         showHistoryExportMenu = false
-                                        ShareHelper.exportAnswerEngineHistory(context, recentAnswers, ExportDocumentFormat.CSV)
+                                        ShareHelper.exportAnswerEngineHistory(context, sourceHistory, ExportDocumentFormat.CSV)
                                     },
                                     modifier = Modifier.testTag("answer_engine_export_csv")
                                 )
@@ -1022,7 +1292,7 @@ fun AnswerEngineScreen(
                                     leadingIcon = { Icon(Icons.Default.Print, contentDescription = null, tint = ElectricCyan) },
                                     onClick = {
                                         showHistoryExportMenu = false
-                                        val doubts = recentAnswers.map { it.toDoubtItem() }
+                                        val doubts = sourceHistory.map { it.toDoubtItem() }
                                         DocumentExportHelper.printPdfDocument(
                                             context = context,
                                             conversationTurns = emptyList(),
@@ -1124,17 +1394,24 @@ fun AnswerEngineScreen(
                     }
                 }
             } else {
-                items(filteredHistoryItems, key = { it.doubtId.takeIf { id -> id > 0L } ?: it.timestamp }) { item ->
-                    val itemKey = item.doubtId.takeIf { id -> id > 0L } ?: item.timestamp
+                items(
+                    filteredHistoryItems,
+                    key = { item ->
+                        if (item.doubtId > 0L) "id_${item.doubtId}"
+                        else "q_${item.query.trim().lowercase().hashCode()}_${item.timestamp}"
+                    }
+                ) { item ->
+                    val itemKey = if (item.doubtId > 0L) "id_${item.doubtId}"
+                    else "q_${item.query.trim().lowercase().hashCode()}_${item.timestamp}"
                     SwipeToDeleteContainer(
                         itemKey = itemKey,
-                        enabled = item.doubtId > 0L,
+                        enabled = item.doubtId > 0L || item.query.isNotBlank(),
                         cornerRadius = 16.dp,
-                        onDelete = { viewModel.deleteHistoryItem(item.doubtId) },
+                        onDelete = { viewModel.deleteHistoryItem(item.doubtId, item.query) },
                         modifier = Modifier
                             .fillMaxWidth()
                             .widthIn(max = 600.dp),
-                        backgroundTestTag = "answer_history_swipe_bg_${item.doubtId}"
+                        backgroundTestTag = "answer_history_swipe_bg_$itemKey"
                     ) {
                         AnswerHistoryItemCard(
                             item = item,
@@ -1145,7 +1422,7 @@ fun AnswerEngineScreen(
                             onToggleFavorite = { viewModel.toggleFavorite(item) },
                             onAssignTag = { tag -> viewModel.updateCustomTag(item, tag) },
                             onGenerateSummary = { viewModel.generateOneSentenceSummary(item) },
-                            onDelete = { viewModel.deleteHistoryItem(item.doubtId) },
+                            onDelete = { viewModel.deleteHistoryItem(item.doubtId, item.query) },
                             onLongClickDelete = { pendingDeleteItem = item }
                         )
                     }
@@ -1278,6 +1555,92 @@ private fun PipelineStageBadge(
                 )
             )
         }
+    }
+}
+
+@Composable
+private fun AnswerMicPulseRings(batterySaverActive: Boolean) {
+    val orbTransition = rememberInfiniteTransition(label = "mic_ripple_rings")
+    val ringDuration = if (batterySaverActive) 2800 else 1300
+    val ring1Progress by orbTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = ringDuration, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "mic_ring_1"
+    )
+    val ring2Progress by orbTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = ringDuration, delayMillis = ringDuration / 2, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "mic_ring_2"
+    )
+    Canvas(
+        modifier = Modifier
+            .size(124.dp)
+            .testTag("answer_engine_pulse_rings")
+    ) {
+        val minR = 40.dp.toPx()
+        val maxR = size.minDimension / 2f
+        val r1 = minR + (maxR - minR) * ring1Progress
+        val r2 = minR + (maxR - minR) * ring2Progress
+        drawCircle(
+            color = RoseError.copy(alpha = (1f - ring1Progress) * 0.55f),
+            radius = r1,
+            style = Stroke(width = 2.5.dp.toPx())
+        )
+        drawCircle(
+            color = ElectricCyan.copy(alpha = (1f - ring2Progress) * 0.5f),
+            radius = r2,
+            style = Stroke(width = 2.dp.toPx())
+        )
+    }
+}
+
+@Composable
+private fun AnswerLockscreenVisualizer(
+    batterySaverActive: Boolean,
+    wakeNickname: String
+) {
+    val answerAudioRms by ListeningStateManager.answerAudioRms.collectAsStateWithLifecycle()
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        border = BorderStroke(1.dp, EmeraldSuccess.copy(alpha = 0.45f)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("answer_engine_lockscreen_visualizer")
+    ) {
+        WaveformVisualizer(
+            isListening = false,
+            audioRms = answerAudioRms,
+            batterySaverActive = batterySaverActive,
+            isWakeStandby = true,
+            wakeNickname = wakeNickname,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+        )
+    }
+}
+
+@Composable
+private fun AnswerLockscreenLiveTranscript(modifier: Modifier = Modifier) {
+    val answerLiveTranscript by ListeningStateManager.answerLiveTranscript.collectAsStateWithLifecycle()
+    if (answerLiveTranscript.isNotBlank()) {
+        Text(
+            text = "\"$answerLiveTranscript\"",
+            style = MaterialTheme.typography.bodySmall.copy(
+                color = ElectricCyan,
+                fontWeight = FontWeight.Medium
+            ),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = modifier.testTag("answer_lockscreen_live_transcript")
+        )
     }
 }
 

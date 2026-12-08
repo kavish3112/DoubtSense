@@ -17,6 +17,17 @@ enum class ListeningCaptureMode(val label: String) {
     CONTINUOUS_LISTENING("Continuous Listening")
 }
 
+enum class VoiceTargetSection(val label: String) {
+    LIVE_SENSE("Live Sense"),
+    ANSWERS("Answers")
+}
+
+enum class WakeSensitivityLevel(val label: String, val description: String) {
+    HIGH("High", "Fast partial-speech wake, fuzzy phonetic match, and mid-sentence triggers"),
+    BALANCED("Balanced", "Accurate greeting and compound nickname matching with moderate battery use"),
+    LOW_POWER("Strict Saver", "Exact nickname / greeting match only with zero partial scanning")
+}
+
 data class LanguageOption(
     val displayName: String,
     val aiLanguageName: String,
@@ -26,7 +37,8 @@ data class LanguageOption(
 
 /**
  * Centralized persisted preferences manager for DoubtSense themes, speech/AI languages,
- * listening mode, TTS speech rate, Battery Saver, Offline Mode, 30-day cleanup, and custom tags.
+ * listening mode, Power Saver wake sensitivity, explanation depth, notifications, haptics,
+ * Battery Saver, Offline Mode, 30-day cleanup, and custom tags.
  */
 object AppPreferencesManager {
     private const val PREFS_NAME = "doubtsense_prefs"
@@ -38,11 +50,29 @@ object AppPreferencesManager {
     private const val KEY_TTS_SPEECH_PITCH = "tts_speech_pitch"
     private const val KEY_LISTENING_MODE = "listening_capture_mode"
     private const val KEY_BATTERY_SAVER = "battery_saver_mode"
+    private const val KEY_POWER_SAVER_WAKE = "power_saver_wake_mode"
+    private const val KEY_WAKE_SENSITIVITY = "wake_sensitivity_level"
+    private const val KEY_LOW_POWER_MODE = "low_power_listening_mode"
+    private const val KEY_CLARIFICATION_MODE = "clarification_mode"
+    private const val KEY_EXPLANATION_DEPTH = "explanation_depth"
+    private const val KEY_NOTIFY_SUMMARIES = "notify_summaries_enabled"
+    private const val KEY_VIBRATION_FEEDBACK = "vibration_feedback_enabled"
     private const val KEY_OFFLINE_MODE = "offline_mode"
     private const val KEY_AUTO_CLEANUP_30_DAYS = "auto_cleanup_30_days"
     private const val KEY_CUSTOM_TAGS = "custom_tags_json"
     private const val KEY_LAST_CLOUD_SYNC = "last_cloud_sync_timestamp"
     private const val KEY_AUTO_CLOUD_SYNC = "auto_cloud_sync_enabled"
+    private const val KEY_WAKE_NICKNAME = "wake_nickname"
+    private const val KEY_WAKE_NICKNAME_UPDATED_AT = "wake_nickname_updated_at"
+    private const val KEY_WAKE_WORD_ENABLED = "wake_word_enabled"
+    private const val KEY_WAKE_AUTO_LAUNCH_VOICE = "wake_auto_launch_voice"
+    private const val KEY_WAKE_SOUND_FEEDBACK = "wake_sound_feedback_enabled"
+    private const val KEY_PREFERRED_VOICE_SECTION = "preferred_voice_section"
+    private const val KEY_LOCK_SCREEN_ACCESS = "lock_screen_access_enabled"
+
+    const val DEFAULT_WAKE_NICKNAME = "Hey DoubtSense"
+    val SUGGESTED_WAKE_NICKNAMES = listOf("Hey DoubtSense", "Nova", "Jarvis", "Atlas", "Study Buddy")
+    val EXPLANATION_DEPTH_OPTIONS = listOf("Concise", "Balanced", "In-Depth")
 
     val SUPPORTED_LANGUAGES = listOf(
         LanguageOption("English (US)", "English", "en-US", "EN"),
@@ -78,6 +108,27 @@ object AppPreferencesManager {
     private val _batterySaverMode = MutableStateFlow(false)
     val batterySaverMode: StateFlow<Boolean> = _batterySaverMode.asStateFlow()
 
+    private val _powerSaverMode = MutableStateFlow(false)
+    val powerSaverMode: StateFlow<Boolean> = _powerSaverMode.asStateFlow()
+
+    private val _wakeSensitivity = MutableStateFlow(WakeSensitivityLevel.BALANCED)
+    val wakeSensitivity: StateFlow<WakeSensitivityLevel> = _wakeSensitivity.asStateFlow()
+
+    private val _lowPowerMode = MutableStateFlow(false)
+    val lowPowerMode: StateFlow<Boolean> = _lowPowerMode.asStateFlow()
+
+    private val _clarificationMode = MutableStateFlow("PRIVATE")
+    val clarificationMode: StateFlow<String> = _clarificationMode.asStateFlow()
+
+    private val _explanationDepth = MutableStateFlow("Balanced")
+    val explanationDepth: StateFlow<String> = _explanationDepth.asStateFlow()
+
+    private val _notifySummaries = MutableStateFlow(true)
+    val notifySummaries: StateFlow<Boolean> = _notifySummaries.asStateFlow()
+
+    private val _vibrationFeedback = MutableStateFlow(true)
+    val vibrationFeedback: StateFlow<Boolean> = _vibrationFeedback.asStateFlow()
+
     private val _offlineMode = MutableStateFlow(false)
     val offlineMode: StateFlow<Boolean> = _offlineMode.asStateFlow()
 
@@ -93,8 +144,35 @@ object AppPreferencesManager {
     private val _autoCloudSyncEnabled = MutableStateFlow(true)
     val autoCloudSyncEnabled: StateFlow<Boolean> = _autoCloudSyncEnabled.asStateFlow()
 
+    private val _wakeNickname = MutableStateFlow(DEFAULT_WAKE_NICKNAME)
+    val wakeNickname: StateFlow<String> = _wakeNickname.asStateFlow()
+
+    private val _wakeNicknameUpdatedAtMillis = MutableStateFlow(0L)
+    val wakeNicknameUpdatedAtMillis: StateFlow<Long> = _wakeNicknameUpdatedAtMillis.asStateFlow()
+
+    private val _wakeWordEnabled = MutableStateFlow(false)
+    val wakeWordEnabled: StateFlow<Boolean> = _wakeWordEnabled.asStateFlow()
+
+    private val _wakeWordAutoLaunchVoice = MutableStateFlow(true)
+    val wakeWordAutoLaunchVoice: StateFlow<Boolean> = _wakeWordAutoLaunchVoice.asStateFlow()
+
+    private val _wakeSoundFeedbackEnabled = MutableStateFlow(true)
+    val wakeSoundFeedbackEnabled: StateFlow<Boolean> = _wakeSoundFeedbackEnabled.asStateFlow()
+
+    private val _preferredVoiceSection = MutableStateFlow(VoiceTargetSection.LIVE_SENSE)
+    val preferredVoiceSection: StateFlow<VoiceTargetSection> = _preferredVoiceSection.asStateFlow()
+
+    private val _lockScreenAccessEnabled = MutableStateFlow(true)
+    val lockScreenAccessEnabled: StateFlow<Boolean> = _lockScreenAccessEnabled.asStateFlow()
+
     @Volatile
     private var initialized = false
+
+    fun ensureInitialized(context: Context) {
+        if (!initialized) {
+            init(context)
+        }
+    }
 
     fun init(context: Context) {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -112,10 +190,37 @@ object AppPreferencesManager {
             .getOrDefault(ListeningCaptureMode.PUSH_TO_TALK)
 
         _batterySaverMode.value = prefs.getBoolean(KEY_BATTERY_SAVER, false)
+        _powerSaverMode.value = prefs.getBoolean(KEY_POWER_SAVER_WAKE, false)
+        val sensitivityStr = prefs.getString(KEY_WAKE_SENSITIVITY, WakeSensitivityLevel.BALANCED.name)
+            ?: WakeSensitivityLevel.BALANCED.name
+        _wakeSensitivity.value = runCatching { WakeSensitivityLevel.valueOf(sensitivityStr) }
+            .getOrDefault(WakeSensitivityLevel.BALANCED)
+        _lowPowerMode.value = prefs.getBoolean(KEY_LOW_POWER_MODE, false)
+        val clarStr = prefs.getString(KEY_CLARIFICATION_MODE, "PRIVATE") ?: "PRIVATE"
+        _clarificationMode.value = if (clarStr == "CONVERSATION") "CONVERSATION" else "PRIVATE"
+        val depthStr = prefs.getString(KEY_EXPLANATION_DEPTH, "Balanced") ?: "Balanced"
+        _explanationDepth.value = EXPLANATION_DEPTH_OPTIONS.firstOrNull {
+            it.equals(depthStr, ignoreCase = true)
+        } ?: "Balanced"
+        _notifySummaries.value = prefs.getBoolean(KEY_NOTIFY_SUMMARIES, true)
+        _vibrationFeedback.value = prefs.getBoolean(KEY_VIBRATION_FEEDBACK, true)
+
         _offlineMode.value = prefs.getBoolean(KEY_OFFLINE_MODE, false)
         _autoCleanup30Days.value = prefs.getBoolean(KEY_AUTO_CLEANUP_30_DAYS, false)
         _lastCloudSyncTimestamp.value = prefs.getLong(KEY_LAST_CLOUD_SYNC, 0L)
         _autoCloudSyncEnabled.value = prefs.getBoolean(KEY_AUTO_CLOUD_SYNC, true)
+        _wakeNickname.value = WakeWordDetector.sanitizeNickname(
+            prefs.getString(KEY_WAKE_NICKNAME, DEFAULT_WAKE_NICKNAME) ?: DEFAULT_WAKE_NICKNAME
+        ).ifBlank { DEFAULT_WAKE_NICKNAME }
+        _wakeNicknameUpdatedAtMillis.value = prefs.getLong(KEY_WAKE_NICKNAME_UPDATED_AT, 0L)
+        _wakeWordEnabled.value = prefs.getBoolean(KEY_WAKE_WORD_ENABLED, false)
+        _wakeWordAutoLaunchVoice.value = prefs.getBoolean(KEY_WAKE_AUTO_LAUNCH_VOICE, true)
+        _wakeSoundFeedbackEnabled.value = prefs.getBoolean(KEY_WAKE_SOUND_FEEDBACK, true)
+        val sectionStr = prefs.getString(KEY_PREFERRED_VOICE_SECTION, VoiceTargetSection.LIVE_SENSE.name)
+            ?: VoiceTargetSection.LIVE_SENSE.name
+        _preferredVoiceSection.value = runCatching { VoiceTargetSection.valueOf(sectionStr) }
+            .getOrDefault(VoiceTargetSection.LIVE_SENSE)
+        _lockScreenAccessEnabled.value = prefs.getBoolean(KEY_LOCK_SCREEN_ACCESS, true)
 
         val tagsJson = prefs.getString(KEY_CUSTOM_TAGS, null)
         if (!tagsJson.isNullOrBlank()) {
@@ -187,6 +292,50 @@ object AppPreferencesManager {
             ?.edit()?.putBoolean(KEY_BATTERY_SAVER, enabled)?.apply()
     }
 
+    fun setPowerSaverMode(context: Context?, enabled: Boolean) {
+        _powerSaverMode.value = enabled
+        context?.applicationContext?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            ?.edit()?.putBoolean(KEY_POWER_SAVER_WAKE, enabled)?.apply()
+    }
+
+    fun setWakeSensitivity(context: Context?, level: WakeSensitivityLevel) {
+        _wakeSensitivity.value = level
+        context?.applicationContext?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            ?.edit()?.putString(KEY_WAKE_SENSITIVITY, level.name)?.apply()
+    }
+
+    fun setLowPowerMode(context: Context?, enabled: Boolean) {
+        _lowPowerMode.value = enabled
+        context?.applicationContext?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            ?.edit()?.putBoolean(KEY_LOW_POWER_MODE, enabled)?.apply()
+    }
+
+    fun setClarificationMode(context: Context?, mode: String) {
+        val clean = if (mode.equals("CONVERSATION", ignoreCase = true)) "CONVERSATION" else "PRIVATE"
+        _clarificationMode.value = clean
+        context?.applicationContext?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            ?.edit()?.putString(KEY_CLARIFICATION_MODE, clean)?.apply()
+    }
+
+    fun setExplanationDepth(context: Context?, depth: String) {
+        val clean = EXPLANATION_DEPTH_OPTIONS.firstOrNull { it.equals(depth.trim(), ignoreCase = true) } ?: "Balanced"
+        _explanationDepth.value = clean
+        context?.applicationContext?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            ?.edit()?.putString(KEY_EXPLANATION_DEPTH, clean)?.apply()
+    }
+
+    fun setNotifySummaries(context: Context?, enabled: Boolean) {
+        _notifySummaries.value = enabled
+        context?.applicationContext?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            ?.edit()?.putBoolean(KEY_NOTIFY_SUMMARIES, enabled)?.apply()
+    }
+
+    fun setVibrationFeedback(context: Context?, enabled: Boolean) {
+        _vibrationFeedback.value = enabled
+        context?.applicationContext?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            ?.edit()?.putBoolean(KEY_VIBRATION_FEEDBACK, enabled)?.apply()
+    }
+
     fun setOfflineMode(context: Context?, enabled: Boolean) {
         _offlineMode.value = enabled
         context?.applicationContext?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -241,6 +390,100 @@ object AppPreferencesManager {
         _autoCloudSyncEnabled.value = enabled
         context?.applicationContext?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             ?.edit()?.putBoolean(KEY_AUTO_CLOUD_SYNC, enabled)?.apply()
+    }
+
+    fun isValidWakeNicknameInput(raw: String): Boolean {
+        val clean = WakeWordDetector.sanitizeNickname(raw)
+        return clean.length >= 2 && clean.length <= 32
+    }
+
+    fun setWakeNickname(
+        context: Context?,
+        nickname: String,
+        updatedAtMillis: Long = System.currentTimeMillis()
+    ): String {
+        val clean = WakeWordDetector.sanitizeNickname(nickname).ifBlank { DEFAULT_WAKE_NICKNAME }
+        val safeTs = updatedAtMillis.coerceAtLeast(1L)
+        _wakeNickname.value = clean
+        _wakeNicknameUpdatedAtMillis.value = safeTs
+        context?.applicationContext?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            ?.edit()
+            ?.putString(KEY_WAKE_NICKNAME, clean)
+            ?.putLong(KEY_WAKE_NICKNAME_UPDATED_AT, safeTs)
+            ?.apply()
+        return clean
+    }
+
+    /**
+     * Applies synced Firebase UserProfile preferences when the cloud record is newer than
+     * any local edit (or when the user has not yet customized their nickname locally).
+     */
+    fun applyRemoteUserProfile(
+        context: Context?,
+        wakeNickname: String,
+        preferredVoiceSectionName: String,
+        wakeWordEnabled: Boolean?,
+        lockScreenAccessEnabled: Boolean?,
+        remoteUpdatedAtMillis: Long
+    ): Boolean {
+        val cleanRemoteNick = WakeWordDetector.sanitizeNickname(wakeNickname)
+        if (cleanRemoteNick.isBlank()) return false
+        val localUpdated = _wakeNicknameUpdatedAtMillis.value
+        val shouldAdopt = localUpdated == 0L || remoteUpdatedAtMillis > localUpdated
+        if (!shouldAdopt) return false
+
+        val safeRemoteTs = remoteUpdatedAtMillis.coerceAtLeast(1L)
+        _wakeNickname.value = cleanRemoteNick
+        _wakeNicknameUpdatedAtMillis.value = safeRemoteTs
+
+        val resolvedSection = runCatching { VoiceTargetSection.valueOf(preferredVoiceSectionName) }
+            .getOrDefault(_preferredVoiceSection.value)
+        _preferredVoiceSection.value = resolvedSection
+
+        val editor = context?.applicationContext?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)?.edit()
+        editor?.putString(KEY_WAKE_NICKNAME, cleanRemoteNick)
+        editor?.putLong(KEY_WAKE_NICKNAME_UPDATED_AT, safeRemoteTs)
+        editor?.putString(KEY_PREFERRED_VOICE_SECTION, resolvedSection.name)
+        if (wakeWordEnabled != null) {
+            _wakeWordEnabled.value = wakeWordEnabled
+            editor?.putBoolean(KEY_WAKE_WORD_ENABLED, wakeWordEnabled)
+        }
+        if (lockScreenAccessEnabled != null) {
+            _lockScreenAccessEnabled.value = lockScreenAccessEnabled
+            editor?.putBoolean(KEY_LOCK_SCREEN_ACCESS, lockScreenAccessEnabled)
+        }
+        editor?.apply()
+        return true
+    }
+
+    fun setWakeWordEnabled(context: Context?, enabled: Boolean) {
+        _wakeWordEnabled.value = enabled
+        context?.applicationContext?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            ?.edit()?.putBoolean(KEY_WAKE_WORD_ENABLED, enabled)?.apply()
+    }
+
+    fun setWakeWordAutoLaunchVoice(context: Context?, enabled: Boolean) {
+        _wakeWordAutoLaunchVoice.value = enabled
+        context?.applicationContext?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            ?.edit()?.putBoolean(KEY_WAKE_AUTO_LAUNCH_VOICE, enabled)?.apply()
+    }
+
+    fun setWakeSoundFeedbackEnabled(context: Context?, enabled: Boolean) {
+        _wakeSoundFeedbackEnabled.value = enabled
+        context?.applicationContext?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            ?.edit()?.putBoolean(KEY_WAKE_SOUND_FEEDBACK, enabled)?.apply()
+    }
+
+    fun setPreferredVoiceSection(context: Context?, section: VoiceTargetSection) {
+        _preferredVoiceSection.value = section
+        context?.applicationContext?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            ?.edit()?.putString(KEY_PREFERRED_VOICE_SECTION, section.name)?.apply()
+    }
+
+    fun setLockScreenAccessEnabled(context: Context?, enabled: Boolean) {
+        _lockScreenAccessEnabled.value = enabled
+        context?.applicationContext?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            ?.edit()?.putBoolean(KEY_LOCK_SCREEN_ACCESS, enabled)?.apply()
     }
 
     private fun parseTagsJson(raw: String): List<String> {

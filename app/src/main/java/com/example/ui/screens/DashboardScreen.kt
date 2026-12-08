@@ -9,6 +9,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -29,6 +30,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -47,6 +49,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
@@ -54,12 +57,15 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.CloudOff
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Lightbulb
+import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Share
@@ -74,8 +80,6 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
@@ -94,6 +98,7 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
@@ -102,6 +107,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -135,8 +141,12 @@ import com.example.service.ChatVoiceInputState
 import com.example.service.ListeningState
 import com.example.service.ListeningStateManager
 import com.example.service.LiveChatTurn
+import com.example.ui.components.ClarificationQuestionsPanel
 import com.example.ui.components.DoubtCard
+import com.example.ui.components.ThreadDoubtsSummaryPanel
 import com.example.ui.components.UncertaintyGauge
+import com.example.ui.components.WakeWordLiveBadge
+import com.example.ui.components.WakeWordPulseOrb
 import com.example.ui.components.WaveformVisualizer
 import com.example.ui.theme.AmberWarning
 import com.example.ui.theme.ElectricCyan
@@ -146,8 +156,16 @@ import com.example.ui.theme.RoseError
 import com.example.ui.theme.Slate950
 import com.example.util.AppPreferencesManager
 import com.example.util.BatteryMonitor
+import com.example.util.ClipboardHelper
+import com.example.util.ConversationSummaryFormatter
+import com.example.util.ConversationSummaryStyle
+import com.example.util.DoubtSegmentHighlighter
+import com.example.util.VoiceTargetSection
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -156,33 +174,44 @@ import java.util.Locale
 @Composable
 fun DashboardScreen(
     onNavigateToHistory: () -> Unit,
+    onNavigateToSettings: () -> Unit = {},
+    onOpenRealtimeHighlighter: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val listeningState by ListeningStateManager.listeningState.collectAsState()
-    val liveTranscript by ListeningStateManager.liveTranscript.collectAsState()
     val conversationHistory by ListeningStateManager.conversationHistory.collectAsState()
     val liveChatTurns by ListeningStateManager.liveChatTurns.collectAsState()
-    val liveTranscriptHighlight by ListeningStateManager.liveTranscriptHighlight.collectAsState()
     val liveDoubtAlert by ListeningStateManager.liveDoubtAlert.collectAsState()
+    val threadDoubts by ListeningStateManager.threadDoubts.collectAsState()
     val selectedDoubtForDetail by ListeningStateManager.selectedDoubtForDetail.collectAsState()
     val chatVoiceState by ListeningStateManager.chatVoiceInputState.collectAsState()
     val handsFreeVoiceMode by ListeningStateManager.handsFreeVoiceMode.collectAsState()
-    val audioRms by ListeningStateManager.audioRms.collectAsState()
     val latestDoubt by ListeningStateManager.latestDetectedDoubt.collectAsState()
     val isAnalyzing by ListeningStateManager.isAnalyzing.collectAsState()
     val statusMessage by ListeningStateManager.statusMessage.collectAsState()
     val repository = remember { ListeningStateManager.getRepository(context) }
-    val recentDoubts by repository.allDoubts.collectAsState(initial = emptyList())
-    val uncertaintyIntensity by ListeningStateManager.uncertaintyIntensity.collectAsState()
-    val uncertaintyLabel by ListeningStateManager.uncertaintyLabel.collectAsState()
+    val hasStoredDoubts by remember(repository) {
+        repository.allDoubts.map { it.isNotEmpty() }.distinctUntilChanged()
+    }.collectAsState(initial = false)
     val autoReadAloud by ListeningStateManager.autoReadAloud.collectAsState()
     val factCheckingMode by ListeningStateManager.factCheckingMode.collectAsState()
     val cloudSyncState by CloudSyncManager.syncState.collectAsState()
     val batterySaverPref by AppPreferencesManager.batterySaverMode.collectAsState()
-    val batterySaverActive = remember(batterySaverPref) {
-        batterySaverPref || BatteryMonitor.getBatteryStatus(context).isPowerSaveMode
-    }
+    val powerSaverPref by AppPreferencesManager.powerSaverMode.collectAsState()
+    val wakePowerPolicy by ListeningStateManager.wakePowerPolicy.collectAsState()
+    var isSystemPowerSaveMode by remember { mutableStateOf(false) }
+    val batterySaverActive = batterySaverPref ||
+        powerSaverPref ||
+        wakePowerPolicy.isPowerSaverThrottled ||
+        isSystemPowerSaveMode
+    val wakeNickname by AppPreferencesManager.wakeNickname.collectAsState()
+    val wakeWordEnabled by AppPreferencesManager.wakeWordEnabled.collectAsState()
+    val preferredVoiceSection by AppPreferencesManager.preferredVoiceSection.collectAsState()
+    val lockScreenAccessEnabled by AppPreferencesManager.lockScreenAccessEnabled.collectAsState()
+    val wakeStandbyActive by ListeningStateManager.wakeStandbyActive.collectAsState()
+    val answerMicActive by ListeningStateManager.answerMicActive.collectAsState()
+    val wakeActivationBanner by ListeningStateManager.wakeActivationBanner.collectAsState()
 
     var manualInputText by remember { mutableStateOf("") }
     var pendingHandsFreeActivation by remember { mutableStateOf(false) }
@@ -195,12 +224,28 @@ fun DashboardScreen(
         )
     }
 
+    LaunchedEffect(Unit) {
+        isSystemPowerSaveMode = withContext(Dispatchers.IO) {
+            BatteryMonitor.getBatteryStatus(context).isPowerSaveMode
+        }
+    }
+
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner, context) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 hasMicPermission = ListeningStateManager.hasRecordAudioPermission(context)
                 ListeningStateManager.refreshChatMicPermissionState(context)
+                ListeningStateManager.refreshWakePowerPolicy(context)
+                isSystemPowerSaveMode = BatteryMonitor.getBatteryStatus(context).isPowerSaveMode
+                if (AppPreferencesManager.wakeWordEnabled.value &&
+                    ListeningStateManager.hasRecordAudioPermission(context) &&
+                    ListeningStateManager.listeningState.value == ListeningState.IDLE &&
+                    !ListeningStateManager.answerMicActive.value &&
+                    !ListeningStateManager.wakeStandbyActive.value
+                ) {
+                    ListeningStateManager.startWakeWordStandby(context)
+                }
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -260,11 +305,35 @@ fun DashboardScreen(
         }
     }
 
-    fun currentSessionDoubts(): List<DoubtItem> {
-        return if (latestDoubt != null) {
-            listOf(latestDoubt!!) + recentDoubts.filter { it.id != latestDoubt!!.id }.take(4)
+    val wakeMicPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { permissions ->
+        val micGranted = permissions[Manifest.permission.RECORD_AUDIO] == true
+        hasMicPermission = micGranted
+        if (micGranted) {
+            AppPreferencesManager.setWakeWordEnabled(context, true)
+            ListeningStateManager.startWakeWordStandby(context)
         } else {
-            recentDoubts.take(5)
+            AppPreferencesManager.setWakeWordEnabled(context, false)
+            val showRationale = findHostActivity(context)?.let {
+                ActivityCompat.shouldShowRequestPermissionRationale(it, Manifest.permission.RECORD_AUDIO)
+            } ?: true
+            ListeningStateManager.onChatMicPermissionResult(
+                granted = false,
+                shouldShowRationale = showRationale,
+                context = context,
+                startImmediately = false
+            )
+        }
+    }
+
+    suspend fun loadCurrentSessionDoubts(): List<DoubtItem> = withContext(Dispatchers.IO) {
+        val stored = repository.getAllDoubtsOnce()
+        val latest = latestDoubt
+        if (latest != null) {
+            listOf(latest) + stored.filter { it.id != latest.id }.take(4)
+        } else {
+            stored.take(5)
         }
     }
 
@@ -279,7 +348,7 @@ fun DashboardScreen(
                     context = context,
                     targetUri = targetUri,
                     conversationTurns = conversationHistory,
-                    doubts = currentSessionDoubts(),
+                    doubts = loadCurrentSessionDoubts(),
                     format = ExportDocumentFormat.STRUCTURED_TEXT,
                     documentTitle = "DoubtSense Live Session & Analysis",
                     sessions = liveSessionSnapshotList()
@@ -297,7 +366,7 @@ fun DashboardScreen(
                     context = context,
                     targetUri = targetUri,
                     conversationTurns = conversationHistory,
-                    doubts = currentSessionDoubts(),
+                    doubts = loadCurrentSessionDoubts(),
                     format = ExportDocumentFormat.PDF,
                     documentTitle = "DoubtSense Live Session & Analysis",
                     sessions = liveSessionSnapshotList()
@@ -306,13 +375,45 @@ fun DashboardScreen(
         }
     }
 
-    LazyColumn(
-        modifier = modifier
-            .fillMaxSize()
-            .padding(horizontal = 16.dp)
-            .testTag("dashboard_lazy_column"),
-        verticalArrangement = Arrangement.spacedBy(16.dp)
-    ) {
+    var isSummaryManuallyOpen by remember { mutableStateOf(false) }
+    var sidePanelDismissedByUser by remember { mutableStateOf(false) }
+    var showConversationSummaryDialog by remember { mutableStateOf(false) }
+    var summaryStyle by remember { mutableStateOf(ConversationSummaryStyle.CLEAN_TEXT) }
+    var summaryCopied by remember { mutableStateOf(false) }
+
+    BoxWithConstraints(modifier = modifier.fillMaxSize()) {
+        val isWideScreen = maxWidth >= 720.dp
+        val showWideSidePanel = isWideScreen &&
+            (isSummaryManuallyOpen || (threadDoubts.isNotEmpty() && !sidePanelDismissedByUser))
+        val showCompactFloatingPanel = !isWideScreen && isSummaryManuallyOpen
+
+        BackHandler(enabled = showCompactFloatingPanel) {
+            isSummaryManuallyOpen = false
+        }
+
+        val toggleSummaryPanel = {
+            if (isWideScreen) {
+                if (showWideSidePanel) {
+                    isSummaryManuallyOpen = false
+                    sidePanelDismissedByUser = true
+                } else {
+                    isSummaryManuallyOpen = true
+                    sidePanelDismissedByUser = false
+                }
+            } else {
+                isSummaryManuallyOpen = !isSummaryManuallyOpen
+            }
+        }
+
+        Row(modifier = Modifier.fillMaxSize()) {
+            LazyColumn(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .padding(horizontal = 16.dp)
+                    .testTag("dashboard_lazy_column"),
+                verticalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
         item {
             Spacer(modifier = Modifier.height(8.dp))
             // App Branding Header
@@ -509,6 +610,327 @@ fun DashboardScreen(
                     )
                 }
             }
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            // App Nickname & Siri/Google-Style Voice Wake Bar with Pulsing Standby Indicator
+            val isWakeListeningActive = wakeWordEnabled &&
+                (wakeStandbyActive || listeningState == ListeningState.LISTENING)
+            val wakeSurfaceColor by animateColorAsState(
+                targetValue = when {
+                    isWakeListeningActive -> EmeraldSuccess.copy(alpha = 0.13f)
+                    wakeWordEnabled -> ElectricCyan.copy(alpha = 0.12f)
+                    else -> MaterialTheme.colorScheme.surfaceVariant
+                },
+                label = "wake_surface_color"
+            )
+            val wakeBorderColor by animateColorAsState(
+                targetValue = when {
+                    isWakeListeningActive -> EmeraldSuccess.copy(alpha = 0.60f)
+                    wakeWordEnabled -> ElectricCyan.copy(alpha = 0.42f)
+                    else -> MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
+                },
+                label = "wake_border_color"
+            )
+            Surface(
+                onClick = onNavigateToSettings,
+                color = wakeSurfaceColor,
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(1.dp, wakeBorderColor),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .testTag("dashboard_wake_nickname_pill")
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        WakeWordPulseOrb(
+                            isListening = isWakeListeningActive,
+                            batterySaverActive = batterySaverActive,
+                            orbSize = 34.dp
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = if (wakeWordEnabled) {
+                                        if (isWakeListeningActive) {
+                                            "Listening for \"$wakeNickname\""
+                                        } else {
+                                            "Nickname \"$wakeNickname\" • Tap to adjust"
+                                        }
+                                    } else {
+                                        "App Nickname: \"$wakeNickname\" (Tap to configure)"
+                                    },
+                                    style = MaterialTheme.typography.labelMedium.copy(
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        fontWeight = if (isWakeListeningActive) FontWeight.SemiBold else FontWeight.Medium
+                                    ),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false)
+                                )
+                                WakeWordLiveBadge(
+                                    isListening = isWakeListeningActive,
+                                    batterySaverActive = batterySaverActive
+                                )
+                            }
+                            if (isWakeListeningActive) {
+                                Text(
+                                    text = buildString {
+                                        append("Say \"$wakeNickname\" anytime • ${preferredVoiceSection.label}")
+                                        if (lockScreenAccessEnabled) append(" (Lock Screen)")
+                                        if (powerSaverPref || wakePowerPolicy.isPowerSaverThrottled) {
+                                            append(" • Power Saver (${wakePowerPolicy.effectiveSensitivity.label})")
+                                        }
+                                    },
+                                    style = MaterialTheme.typography.bodySmall.copy(
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        fontSize = 10.5.sp
+                                    ),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            } else if (powerSaverPref || wakePowerPolicy.isPowerSaverThrottled) {
+                                Text(
+                                    text = "${stringResource(R.string.power_saver_badge_label)}: ${wakePowerPolicy.effectiveSensitivity.label}",
+                                    style = MaterialTheme.typography.bodySmall.copy(
+                                        color = EmeraldSuccess,
+                                        fontSize = 10.5.sp
+                                    ),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.testTag("dashboard_power_saver_pill")
+                                )
+                            }
+                        }
+                    }
+                    Spacer(modifier = Modifier.width(6.dp))
+                    FilledTonalButton(
+                        onClick = {
+                            if (wakeWordEnabled) {
+                                AppPreferencesManager.setWakeWordEnabled(context, false)
+                                ListeningStateManager.stopWakeWordStandby(context)
+                            } else {
+                                if (ListeningStateManager.hasRecordAudioPermission(context)) {
+                                    AppPreferencesManager.setWakeWordEnabled(context, true)
+                                    ListeningStateManager.startWakeWordStandby(context)
+                                } else {
+                                    val perms = mutableListOf(Manifest.permission.RECORD_AUDIO)
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                        perms.add(Manifest.permission.POST_NOTIFICATIONS)
+                                    }
+                                    wakeMicPermissionLauncher.launch(perms.toTypedArray())
+                                }
+                            }
+                        },
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = if (wakeWordEnabled) EmeraldSuccess.copy(alpha = 0.22f) else ElectricCyan.copy(alpha = 0.18f),
+                            contentColor = if (wakeWordEnabled) EmeraldSuccess else ElectricCyan
+                        ),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("dashboard_wake_toggle_button")
+                    ) {
+                        Text(
+                            text = if (wakeWordEnabled) "Wake On" else "Enable Wake",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            // User choice of active section for mic / nickname wake (Live Sense vs Answers) + Lock-Screen status
+            val selectedWakeSection = if (answerMicActive) VoiceTargetSection.ANSWERS else preferredVoiceSection
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f),
+                border = BorderStroke(
+                    1.dp,
+                    if (answerMicActive || lockScreenAccessEnabled) ElectricCyan.copy(alpha = 0.28f)
+                    else MaterialTheme.colorScheme.outline.copy(alpha = 0.28f)
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("dashboard_voice_section_row")
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        FilterChip(
+                            selected = selectedWakeSection == VoiceTargetSection.LIVE_SENSE,
+                            onClick = {
+                                ListeningStateManager.switchActiveVoiceSection(
+                                    context = context,
+                                    section = VoiceTargetSection.LIVE_SENSE,
+                                    startMicNow = answerMicActive || listeningState == ListeningState.LISTENING
+                                )
+                            },
+                            label = { Text(stringResource(R.string.section_live_sense), fontSize = 11.sp) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = ElectricCyan.copy(alpha = 0.2f),
+                                selectedLabelColor = ElectricCyan
+                            ),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("dashboard_target_live_sense_chip")
+                        )
+                        FilterChip(
+                            selected = selectedWakeSection == VoiceTargetSection.ANSWERS,
+                            onClick = {
+                                ListeningStateManager.switchActiveVoiceSection(
+                                    context = context,
+                                    section = VoiceTargetSection.ANSWERS,
+                                    startMicNow = answerMicActive || listeningState == ListeningState.LISTENING
+                                )
+                            },
+                            label = { Text(stringResource(R.string.section_answers), fontSize = 11.sp) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = EmeraldSuccess.copy(alpha = 0.2f),
+                                selectedLabelColor = EmeraldSuccess
+                            ),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("dashboard_target_answers_chip")
+                        )
+                    }
+                    if (lockScreenAccessEnabled || answerMicActive) {
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = EmeraldSuccess.copy(alpha = 0.14f),
+                            modifier = Modifier.testTag("dashboard_lockscreen_status_badge")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.LockOpen,
+                                    contentDescription = null,
+                                    tint = EmeraldSuccess,
+                                    modifier = Modifier.size(12.dp)
+                                )
+                                Text(
+                                    text = if (answerMicActive) "Answers Mic On" else "Lock Ready",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        color = EmeraldSuccess,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 10.sp
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            AnimatedVisibility(
+                visible = wakeActivationBanner != null,
+                enter = fadeIn() + expandVertically(),
+                exit = fadeOut() + shrinkVertically()
+            ) {
+                wakeActivationBanner?.let { banner ->
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = EmeraldSuccess.copy(alpha = 0.14f),
+                        border = BorderStroke(1.dp, EmeraldSuccess.copy(alpha = 0.45f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 8.dp)
+                            .testTag("wake_activation_banner")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.RecordVoiceOver,
+                                    contentDescription = null,
+                                    tint = EmeraldSuccess,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Column {
+                                    Text(
+                                        text = "Awakened by \"${banner.nickname}\"",
+                                        style = MaterialTheme.typography.labelMedium.copy(
+                                            color = EmeraldSuccess,
+                                            fontWeight = FontWeight.Bold
+                                        ),
+                                        modifier = Modifier.testTag("wake_banner_title")
+                                    )
+                                    Text(
+                                        text = buildString {
+                                            if (banner.inlineCommand.isNotBlank()) {
+                                                append("Answering in ${banner.targetSection.label}: \"${banner.inlineCommand}\"")
+                                            } else {
+                                                append("DoubtSense is on in ${banner.targetSection.label} and ready for your question.")
+                                            }
+                                            if (banner.fromLockScreen) {
+                                                append(" (Lock Screen)")
+                                            }
+                                        },
+                                        style = MaterialTheme.typography.bodySmall.copy(
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            fontSize = 11.5.sp
+                                        ),
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                            IconButton(
+                                onClick = { ListeningStateManager.dismissWakeActivationBanner() },
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .testTag("dismiss_wake_banner")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Close,
+                                    contentDescription = stringResource(R.string.wake_banner_dismiss_cd),
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         // Hero Voice & Waveform Card
@@ -529,26 +951,38 @@ fun DashboardScreen(
                         .padding(20.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
+                    val isHeroWakeListening = wakeWordEnabled &&
+                        (wakeStandbyActive || listeningState == ListeningState.LISTENING)
                     Text(
                         text = when (listeningState) {
                             ListeningState.LISTENING -> "Listening to Conversation..."
                             ListeningState.PAUSED -> "Listening Paused"
                             ListeningState.PROCESSING -> "Analyzing Context & Doubts..."
-                            ListeningState.IDLE -> "Microphone Idle"
+                            ListeningState.IDLE -> if (isHeroWakeListening) {
+                                "Listening for \"$wakeNickname\"..."
+                            } else {
+                                "Microphone Idle"
+                            }
                         },
                         style = MaterialTheme.typography.titleMedium.copy(
                             fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
+                            color = if (listeningState == ListeningState.IDLE && isHeroWakeListening) {
+                                EmeraldSuccess
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
+                            }
+                        ),
+                        modifier = Modifier.testTag("hero_listening_headline")
                     )
 
                     Spacer(modifier = Modifier.height(14.dp))
 
-                    // Waveform Animation
-                    WaveformVisualizer(
+                    // Waveform & Ambient Wake-Word Pulse Animation
+                    DashboardHeroWaveform(
                         isListening = listeningState == ListeningState.LISTENING,
-                        audioRms = audioRms,
-                        batterySaverActive = batterySaverActive
+                        batterySaverActive = batterySaverActive,
+                        isWakeStandby = isHeroWakeListening,
+                        wakeNickname = wakeNickname
                     )
 
                     Spacer(modifier = Modifier.height(18.dp))
@@ -665,9 +1099,7 @@ fun DashboardScreen(
 
         // Real-Time Speech Uncertainty Intensity Gauge
         item {
-            UncertaintyGauge(
-                uncertaintyIntensity = uncertaintyIntensity,
-                uncertaintyLabel = uncertaintyLabel,
+            DashboardUncertaintyGaugeSection(
                 isAnalyzing = isAnalyzing,
                 isListening = listeningState == ListeningState.LISTENING
             )
@@ -686,105 +1118,132 @@ fun DashboardScreen(
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(
-                                imageVector = Icons.Default.GraphicEq,
-                                contentDescription = null,
-                                tint = NeonViolet,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = "Live Speech Transcript & Context Flow",
-                                style = MaterialTheme.typography.titleSmall.copy(
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = MaterialTheme.colorScheme.onSurface
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.GraphicEq,
+                                    contentDescription = null,
+                                    tint = NeonViolet,
+                                    modifier = Modifier.size(16.dp)
                                 )
-                            )
-                        }
-
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            if (conversationHistory.isNotEmpty() || latestDoubt != null || recentDoubts.isNotEmpty()) {
-                                var showSessionExportMenu by remember { mutableStateOf(false) }
-                                Box {
-                                    OutlinedButton(
-                                        onClick = { showSessionExportMenu = true },
-                                        modifier = Modifier
-                                            .heightIn(min = 48.dp)
-                                            .testTag("export_session_button")
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Default.Share,
-                                            contentDescription = "Export conversation",
-                                            modifier = Modifier.size(13.dp)
-                                        )
-                                        Spacer(modifier = Modifier.width(4.dp))
-                                        Text("Export", fontSize = 11.sp)
-                                    }
-
-                                    DropdownMenu(
-                                        expanded = showSessionExportMenu,
-                                        onDismissRequest = { showSessionExportMenu = false }
-                                    ) {
-                                        DropdownMenuItem(
-                                            text = { Text("💾 Save Session as Text (.txt)") },
-                                            onClick = {
-                                                showSessionExportMenu = false
-                                                val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-                                                saveLiveSessionTxtLauncher.launch("doubtsense_live_session_$ts.txt")
-                                            },
-                                            modifier = Modifier.testTag("dashboard_save_session_txt")
-                                        )
-                                        DropdownMenuItem(
-                                            text = { Text("💾 Save Session as PDF (.pdf)") },
-                                            onClick = {
-                                                showSessionExportMenu = false
-                                                val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-                                                saveLiveSessionPdfLauncher.launch("doubtsense_live_session_$ts.pdf")
-                                            },
-                                            modifier = Modifier.testTag("dashboard_save_session_pdf")
-                                        )
-                                        DropdownMenuItem(
-                                            text = { Text("📄 Share Session & Analysis (PDF)") },
-                                            onClick = {
-                                                showSessionExportMenu = false
-                                                ShareHelper.exportFullConversation(
-                                                    context = context,
-                                                    conversationTurns = conversationHistory,
-                                                    doubts = currentSessionDoubts(),
-                                                    format = ExportDocumentFormat.PDF,
-                                                    title = "DoubtSense Live Session & Analysis",
-                                                    sessions = liveSessionSnapshotList()
-                                                )
-                                            },
-                                            modifier = Modifier.testTag("dashboard_share_session_pdf")
-                                        )
-                                        DropdownMenuItem(
-                                            text = { Text("📝 Share Session & Analysis (.txt)") },
-                                            onClick = {
-                                                showSessionExportMenu = false
-                                                ShareHelper.exportFullConversation(
-                                                    context = context,
-                                                    conversationTurns = conversationHistory,
-                                                    doubts = currentSessionDoubts(),
-                                                    format = ExportDocumentFormat.STRUCTURED_TEXT,
-                                                    title = "DoubtSense Live Session & Analysis",
-                                                    sessions = liveSessionSnapshotList()
-                                                )
-                                            },
-                                            modifier = Modifier.testTag("dashboard_share_session_txt")
-                                        )
-                                    }
-                                }
-                                Spacer(modifier = Modifier.width(6.dp))
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = "Live Speech Transcript & Context Flow",
+                                    style = MaterialTheme.typography.titleSmall.copy(
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    ),
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                             }
 
-                            if (conversationHistory.isNotEmpty() || liveTranscript.isNotBlank()) {
+                            Spacer(modifier = Modifier.width(8.dp))
+
+                            Surface(
+                                onClick = toggleSummaryPanel,
+                                color = if (threadDoubts.isNotEmpty()) {
+                                    AmberWarning.copy(alpha = 0.16f)
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceVariant
+                                },
+                                shape = RoundedCornerShape(14.dp),
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (threadDoubts.isNotEmpty()) {
+                                        AmberWarning.copy(alpha = 0.48f)
+                                    } else {
+                                        MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)
+                                    }
+                                ),
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("thread_summary_toggle_button")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Lightbulb,
+                                        contentDescription = stringResource(R.string.cd_toggle_thread_doubts),
+                                        tint = if (threadDoubts.isNotEmpty()) AmberWarning else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Text(
+                                        text = "${stringResource(R.string.thread_doubts_button_label)} (${threadDoubts.size})",
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            color = if (threadDoubts.isNotEmpty()) AmberWarning else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    )
+                                }
+                            }
+                        }
+
+                        val hasLivePartialText by remember {
+                            ListeningStateManager.liveTranscript.map { it.isNotBlank() }.distinctUntilChanged()
+                        }.collectAsState(initial = false)
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = onOpenRealtimeHighlighter,
+                                border = BorderStroke(1.dp, ElectricCyan.copy(alpha = 0.45f)),
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("open_realtime_highlighter_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Psychology,
+                                    contentDescription = stringResource(R.string.cd_open_realtime_highlighter),
+                                    tint = ElectricCyan,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = stringResource(R.string.realtime_highlight_open_label),
+                                    color = ElectricCyan,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+
+                            if (conversationHistory.isNotEmpty() || liveChatTurns.isNotEmpty() || threadDoubts.isNotEmpty() || latestDoubt != null || hasStoredDoubts) {
+                                OutlinedButton(
+                                    onClick = {
+                                        summaryCopied = false
+                                        showConversationSummaryDialog = true
+                                    },
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("export_session_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Share,
+                                        contentDescription = stringResource(R.string.cd_share_export_conversation),
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = stringResource(R.string.action_share_export),
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                            }
+
+                            if (conversationHistory.isNotEmpty() || hasLivePartialText) {
                                 OutlinedButton(
                                     onClick = { ListeningStateManager.clearTranscript() },
                                     modifier = Modifier.heightIn(min = 48.dp)
@@ -852,8 +1311,13 @@ fun DashboardScreen(
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis
                                             )
+                                            val bannerSegmentPreview = alert.flaggedSegments.firstOrNull() ?: alert.snippet
                                             Text(
-                                                text = "\"${alert.snippet}\"",
+                                                text = if (alert.flaggedSegments.isNotEmpty()) {
+                                                    "${stringResource(R.string.chat_flagged_segment_label)}: \"$bannerSegmentPreview\""
+                                                } else {
+                                                    "\"$bannerSegmentPreview\""
+                                                },
                                                 style = MaterialTheme.typography.bodySmall.copy(
                                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                     fontSize = 11.sp
@@ -901,111 +1365,50 @@ fun DashboardScreen(
                         color = MaterialTheme.colorScheme.surfaceVariant,
                         shape = RoundedCornerShape(12.dp)
                     ) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(12.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            if (liveChatTurns.isEmpty() && conversationHistory.isEmpty() && liveTranscript.isBlank()) {
-                                Text(
-                                    text = "Start speaking or tap a sample conversation below to see real-time doubt recognition in action...",
-                                    style = MaterialTheme.typography.bodySmall.copy(
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f)
-                                    )
-                                )
-                            } else {
-                                if (liveChatTurns.isNotEmpty()) {
-                                    liveChatTurns.takeLast(6).forEach { turn ->
-                                        ChatTranscriptTurnRow(
-                                            turn = turn,
-                                            batterySaverActive = batterySaverActive,
-                                            onInspectDoubt = { doubtId ->
-                                                ListeningStateManager.selectDoubtById(doubtId, context)
-                                            }
-                                        )
-                                    }
-                                } else {
-                                    conversationHistory.takeLast(4).forEach { turn ->
-                                        Text(
-                                            text = "• $turn",
-                                            style = MaterialTheme.typography.bodySmall.copy(
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                fontFamily = FontFamily.SansSerif
-                                            ),
-                                            modifier = Modifier.padding(vertical = 2.dp)
-                                        )
-                                    }
-                                }
-
-                                if (liveTranscript.isNotBlank()) {
-                                    val isLiveDoubt = liveTranscriptHighlight == ChatTurnHighlightState.UNCERTAIN_LIVE
-                                    val liveBg by animateColorAsState(
-                                        targetValue = if (isLiveDoubt) AmberWarning.copy(alpha = 0.13f) else ElectricCyan.copy(alpha = 0.08f),
-                                        animationSpec = tween(250),
-                                        label = "live_transcript_bg"
-                                    )
-                                    val liveBorder by animateColorAsState(
-                                        targetValue = if (isLiveDoubt) AmberWarning.copy(alpha = 0.40f) else ElectricCyan.copy(alpha = 0.25f),
-                                        animationSpec = tween(250),
-                                        label = "live_transcript_border"
-                                    )
-                                    val liveTint = if (isLiveDoubt) AmberWarning else ElectricCyan
-                                    Surface(
-                                        shape = RoundedCornerShape(10.dp),
-                                        color = liveBg,
-                                        border = BorderStroke(1.dp, liveBorder),
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(top = 2.dp)
-                                            .testTag("live_partial_transcript_row")
-                                    ) {
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .padding(horizontal = 10.dp, vertical = 8.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                        ) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .size(8.dp)
-                                                    .clip(CircleShape)
-                                                    .background(liveTint)
-                                            )
-                                            Text(
-                                                text = "🎙️ $liveTranscript...",
-                                                style = MaterialTheme.typography.bodyMedium.copy(
-                                                    color = liveTint,
-                                                    fontWeight = FontWeight.Medium
-                                                ),
-                                                modifier = Modifier.weight(1f)
-                                            )
-                                            if (isLiveDoubt) {
-                                                Surface(
-                                                    shape = RoundedCornerShape(8.dp),
-                                                    color = AmberWarning.copy(alpha = 0.18f),
-                                                    modifier = Modifier.testTag("live_partial_doubt_indicator")
-                                                ) {
-                                                    Text(
-                                                        text = stringResource(R.string.chat_live_doubt_signal),
-                                                        style = MaterialTheme.typography.labelSmall.copy(
-                                                            color = AmberWarning,
-                                                            fontWeight = FontWeight.Bold,
-                                                            fontSize = 10.sp
-                                                        ),
-                                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
-                                                    )
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
+                        DashboardTranscriptFeedSection(
+                            liveChatTurns = liveChatTurns,
+                            conversationHistory = conversationHistory,
+                            batterySaverActive = batterySaverActive,
+                            onInspectDoubt = { doubtId ->
+                                ListeningStateManager.selectDoubtById(doubtId, context)
                             }
-                        }
+                        )
                     }
 
                     Spacer(modifier = Modifier.height(12.dp))
+
+                    // Three AI-Suggested Clarification Questions for the active detected doubt
+                    val activeThreadDoubt = threadDoubts.lastOrNull()
+                    val activeClarificationDoubt = activeThreadDoubt?.doubt ?: latestDoubt
+                    val activeClarificationQuestions = remember(
+                        activeThreadDoubt?.doubt?.id,
+                        activeThreadDoubt?.clarificationQuestions,
+                        latestDoubt?.id
+                    ) {
+                        activeThreadDoubt?.clarificationQuestions?.takeIf { it.size == 3 }
+                            ?: activeClarificationDoubt?.let { ListeningStateManager.getClarificationQuestionsForDoubt(it) }.orEmpty()
+                    }
+                    AnimatedVisibility(
+                        visible = activeClarificationDoubt != null && activeClarificationQuestions.isNotEmpty(),
+                        enter = fadeIn() + expandVertically(),
+                        exit = fadeOut() + shrinkVertically()
+                    ) {
+                        activeClarificationDoubt?.let { sourceDoubt ->
+                            ClarificationQuestionsPanel(
+                                questions = activeClarificationQuestions,
+                                topic = sourceDoubt.topic,
+                                isBusy = isAnalyzing,
+                                onQuestionClick = { question ->
+                                    ListeningStateManager.askClarificationQuestionInChat(
+                                        question = question,
+                                        sourceDoubt = sourceDoubt,
+                                        context = context
+                                    )
+                                },
+                                modifier = Modifier.padding(bottom = 10.dp)
+                            )
+                        }
+                    }
 
                     // Inline Microphone Permission Rationale / Settings Banner inside Chat Interface
                     val permissionDeniedState = chatVoiceState as? ChatVoiceInputState.PermissionDenied
@@ -1599,9 +2002,387 @@ fun DashboardScreen(
         item {
             Spacer(modifier = Modifier.height(88.dp))
         }
+            } // end LazyColumn
+
+            AnimatedVisibility(visible = showWideSidePanel) {
+                ThreadDoubtsSummaryPanel(
+                    threadDoubts = threadDoubts,
+                    isBusy = isAnalyzing,
+                    onInspectDoubt = { entry ->
+                        ListeningStateManager.selectDoubtForDetail(entry.doubt)
+                    },
+                    onAskClarification = { question, sourceDoubt ->
+                        ListeningStateManager.askClarificationQuestionInChat(
+                            question = question,
+                            sourceDoubt = sourceDoubt,
+                            context = context
+                        )
+                    },
+                    onClose = {
+                        isSummaryManuallyOpen = false
+                        sidePanelDismissedByUser = true
+                    },
+                    onShareSummary = {
+                        summaryCopied = false
+                        showConversationSummaryDialog = true
+                    },
+                    modifier = Modifier
+                        .width(320.dp)
+                        .fillMaxHeight()
+                        .padding(top = 12.dp, end = 16.dp, bottom = 12.dp)
+                        .testTag("thread_doubts_side_panel")
+                )
+            }
+        } // end Row
+
+        // Compact Floating Summary Trigger Pill (BottomStart to stay clear of BottomEnd Export FAB)
+        if (!isWideScreen && !showCompactFloatingPanel && threadDoubts.isNotEmpty()) {
+            Surface(
+                onClick = { isSummaryManuallyOpen = true },
+                shape = RoundedCornerShape(24.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, AmberWarning.copy(alpha = 0.55f)),
+                tonalElevation = 6.dp,
+                shadowElevation = 8.dp,
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(start = 16.dp, bottom = 16.dp)
+                    .heightIn(min = 48.dp)
+                    .testTag("thread_doubts_floating_pill")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Lightbulb,
+                        contentDescription = stringResource(R.string.cd_toggle_thread_doubts),
+                        tint = AmberWarning,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = "${stringResource(R.string.thread_doubts_button_label)} (${threadDoubts.size})",
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            color = MaterialTheme.colorScheme.onSurface,
+                            fontWeight = FontWeight.Bold
+                        )
+                    )
+                }
+            }
+        }
+
+        // Compact Floating Summary Overlay View
+        AnimatedVisibility(
+            visible = showCompactFloatingPanel,
+            enter = fadeIn() + expandVertically(),
+            exit = fadeOut() + shrinkVertically(),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 12.dp)
+        ) {
+            ThreadDoubtsSummaryPanel(
+                threadDoubts = threadDoubts,
+                isBusy = isAnalyzing,
+                onInspectDoubt = { entry ->
+                    isSummaryManuallyOpen = false
+                    ListeningStateManager.selectDoubtForDetail(entry.doubt)
+                },
+                onAskClarification = { question, sourceDoubt ->
+                    isSummaryManuallyOpen = false
+                    ListeningStateManager.askClarificationQuestionInChat(
+                        question = question,
+                        sourceDoubt = sourceDoubt,
+                        context = context
+                    )
+                },
+                onClose = { isSummaryManuallyOpen = false },
+                onShareSummary = {
+                    isSummaryManuallyOpen = false
+                    summaryCopied = false
+                    showConversationSummaryDialog = true
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("thread_doubts_floating_panel")
+            )
+        }
+    } // end BoxWithConstraints
+
+    if (showConversationSummaryDialog) {
+        val formattedSummary = remember(
+            liveChatTurns,
+            threadDoubts,
+            conversationHistory,
+            latestDoubt,
+            summaryStyle,
+            showConversationSummaryDialog
+        ) {
+            ConversationSummaryFormatter.buildCopyableSummary(
+                turns = liveChatTurns,
+                threadDoubts = threadDoubts,
+                fallbackHistory = conversationHistory,
+                fallbackLatestDoubt = latestDoubt,
+                style = summaryStyle
+            )
+        }
+        Dialog(
+            onDismissRequest = { showConversationSummaryDialog = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false)
+        ) {
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth(0.94f)
+                    .heightIn(max = 720.dp)
+                    .testTag("conversation_summary_export_dialog"),
+                shape = RoundedCornerShape(24.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                border = BorderStroke(1.dp, ElectricCyan.copy(alpha = 0.45f))
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(R.string.summary_dialog_title),
+                                style = MaterialTheme.typography.titleMedium.copy(
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            )
+                            Text(
+                                text = stringResource(R.string.summary_dialog_subtitle),
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    fontSize = 11.5.sp
+                                )
+                            )
+                        }
+                        IconButton(
+                            onClick = { showConversationSummaryDialog = false },
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("close_conversation_summary_dialog")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = stringResource(R.string.cd_close_summary_dialog)
+                            )
+                        }
+                    }
+
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        FilterChip(
+                            selected = summaryStyle == ConversationSummaryStyle.CLEAN_TEXT,
+                            onClick = {
+                                summaryStyle = ConversationSummaryStyle.CLEAN_TEXT
+                                summaryCopied = false
+                            },
+                            label = { Text(stringResource(R.string.summary_format_plain)) },
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("summary_style_clean_chip")
+                        )
+                        FilterChip(
+                            selected = summaryStyle == ConversationSummaryStyle.MARKDOWN,
+                            onClick = {
+                                summaryStyle = ConversationSummaryStyle.MARKDOWN
+                                summaryCopied = false
+                            },
+                            label = { Text(stringResource(R.string.summary_format_markdown)) },
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("summary_style_markdown_chip")
+                        )
+                    }
+
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f, fill = false)
+                            .heightIn(min = 140.dp, max = 300.dp)
+                    ) {
+                        SelectionContainer {
+                            Text(
+                                text = formattedSummary,
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    fontFamily = FontFamily.Monospace,
+                                    lineHeight = 18.sp
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .verticalScroll(rememberScrollState())
+                                    .padding(12.dp)
+                                    .testTag("conversation_summary_preview_text")
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = {
+                                val copied = ClipboardHelper.copyAnswer(
+                                    context = context,
+                                    text = formattedSummary,
+                                    label = "DoubtSense Conversation Summary",
+                                    showToast = true,
+                                    customToastMessage = context.getString(R.string.summary_copied_toast)
+                                )
+                                if (copied) {
+                                    summaryCopied = true
+                                }
+                            },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (summaryCopied) EmeraldSuccess else ElectricCyan,
+                                contentColor = if (summaryCopied) Color.White else Slate950
+                            ),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("copy_conversation_summary_button")
+                        ) {
+                            Icon(
+                                imageVector = if (summaryCopied) Icons.Default.Check else Icons.Default.ContentCopy,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = if (summaryCopied) {
+                                    stringResource(R.string.action_copied_summary)
+                                } else {
+                                    stringResource(R.string.action_copy_summary)
+                                },
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.sp
+                            )
+                        }
+
+                        FilledTonalButton(
+                            onClick = {
+                                ShareHelper.sharePlainTextSummary(
+                                    context = context,
+                                    summaryText = formattedSummary
+                                )
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("share_conversation_summary_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Share,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = stringResource(R.string.action_share_text),
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.sp
+                            )
+                        }
+                    }
+
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                showConversationSummaryDialog = false
+                                val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+                                saveLiveSessionTxtLauncher.launch("doubtsense_live_session_$ts.txt")
+                            },
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("dashboard_save_session_txt")
+                        ) {
+                            Text("Save .txt", fontSize = 11.sp)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                showConversationSummaryDialog = false
+                                val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+                                saveLiveSessionPdfLauncher.launch("doubtsense_live_session_$ts.pdf")
+                            },
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("dashboard_save_session_pdf")
+                        ) {
+                            Text("Save .pdf", fontSize = 11.sp)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                showConversationSummaryDialog = false
+                                coroutineScope.launch {
+                                    val doubts = loadCurrentSessionDoubts()
+                                    ShareHelper.exportFullConversation(
+                                        context = context,
+                                        conversationTurns = conversationHistory,
+                                        doubts = doubts,
+                                        format = ExportDocumentFormat.PDF,
+                                        title = "DoubtSense Live Session & Analysis",
+                                        sessions = liveSessionSnapshotList()
+                                    )
+                                }
+                            },
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("dashboard_share_session_pdf")
+                        ) {
+                            Text("Share PDF", fontSize = 11.sp)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                showConversationSummaryDialog = false
+                                coroutineScope.launch {
+                                    val doubts = loadCurrentSessionDoubts()
+                                    ShareHelper.exportFullConversation(
+                                        context = context,
+                                        conversationTurns = conversationHistory,
+                                        doubts = doubts,
+                                        format = ExportDocumentFormat.STRUCTURED_TEXT,
+                                        title = "DoubtSense Live Session & Analysis",
+                                        sessions = liveSessionSnapshotList()
+                                    )
+                                }
+                            },
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("dashboard_share_session_txt")
+                        ) {
+                            Text("Share .txt", fontSize = 11.sp)
+                        }
+                    }
+                }
+            }
+        }
     }
 
     selectedDoubtForDetail?.let { inspectedDoubt ->
+        val inspectedClarifications = remember(inspectedDoubt.id, threadDoubts) {
+            ListeningStateManager.getClarificationQuestionsForDoubt(inspectedDoubt)
+        }
         Dialog(
             onDismissRequest = { ListeningStateManager.selectDoubtForDetail(null) },
             properties = DialogProperties(usePlatformDefaultWidth = false)
@@ -1638,16 +2419,33 @@ fun DashboardScreen(
                         }
                     }
                     Spacer(modifier = Modifier.height(8.dp))
-                    Box(
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .weight(1f, fill = false)
-                            .verticalScroll(rememberScrollState())
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         DoubtCard(
                             doubt = inspectedDoubt,
                             initialExpandedDetailed = true
                         )
+                        if (inspectedClarifications.isNotEmpty()) {
+                            ClarificationQuestionsPanel(
+                                questions = inspectedClarifications,
+                                topic = inspectedDoubt.topic,
+                                isBusy = isAnalyzing,
+                                tagPrefix = "inspect_clarification",
+                                onQuestionClick = { question ->
+                                    ListeningStateManager.selectDoubtForDetail(null)
+                                    ListeningStateManager.askClarificationQuestionInChat(
+                                        question = question,
+                                        sourceDoubt = inspectedDoubt,
+                                        context = context
+                                    )
+                                }
+                            )
+                        }
                     }
                 }
             }
@@ -1773,14 +2571,86 @@ private fun ChatTranscriptTurnRow(
                         modifier = Modifier.testTag("chat_turn_doubt_badge_${turn.id}")
                     )
                 }
-                Text(
-                    text = turn.text,
-                    style = MaterialTheme.typography.bodySmall.copy(
-                        color = MaterialTheme.colorScheme.onSurface,
-                        fontWeight = if (isHighlightedDoubt) FontWeight.Medium else FontWeight.Normal,
-                        fontFamily = FontFamily.SansSerif
+                val segmentsToHighlight = remember(turn.text, turn.flaggedSegments, isHighlightedDoubt, isScanning) {
+                    if (turn.flaggedSegments.isNotEmpty()) {
+                        turn.flaggedSegments
+                    } else if (isHighlightedDoubt || isScanning) {
+                        DoubtSegmentHighlighter.detectLivePartialSegments(turn.text)
+                    } else {
+                        emptyList()
+                    }
+                }
+                val highlightedTurnText = remember(turn.text, segmentsToHighlight, accent) {
+                    if (segmentsToHighlight.isNotEmpty()) {
+                        DoubtSegmentHighlighter.buildHighlightedDoubtAnnotatedString(
+                            text = turn.text,
+                            flaggedSegments = segmentsToHighlight,
+                            highlightBackground = accent.copy(alpha = 0.28f),
+                            highlightForeground = accent
+                        )
+                    } else {
+                        null
+                    }
+                }
+                if (highlightedTurnText != null) {
+                    Text(
+                        text = highlightedTurnText,
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            color = MaterialTheme.colorScheme.onSurface,
+                            fontWeight = if (isHighlightedDoubt) FontWeight.Medium else FontWeight.Normal,
+                            fontFamily = FontFamily.SansSerif
+                        )
                     )
-                )
+                } else {
+                    Text(
+                        text = turn.text,
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            color = MaterialTheme.colorScheme.onSurface,
+                            fontWeight = if (isHighlightedDoubt) FontWeight.Medium else FontWeight.Normal,
+                            fontFamily = FontFamily.SansSerif
+                        )
+                    )
+                }
+
+                if (isHighlightedDoubt && turn.flaggedSegments.isNotEmpty()) {
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = accent.copy(alpha = 0.16f),
+                        border = BorderStroke(1.dp, accent.copy(alpha = 0.38f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .semantics(mergeDescendants = true) {}
+                            .testTag("chat_turn_flagged_segments_${turn.id}")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = stringResource(R.string.chat_flagged_segment_label),
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    color = accent,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 10.sp
+                                )
+                            )
+                            Text(
+                                text = turn.flaggedSegments.joinToString(" • ") { "\"$it\"" },
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 11.sp
+                                ),
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("chat_turn_flagged_segment_text_${turn.id}")
+                            )
+                        }
+                    }
+                }
             }
         }
     }
@@ -1845,6 +2715,176 @@ private fun ScenarioChip(
         modifier = Modifier.heightIn(min = 48.dp)
     ) {
         Text(text = label, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+    }
+}
+
+@Composable
+private fun DashboardHeroWaveform(
+    isListening: Boolean,
+    batterySaverActive: Boolean,
+    isWakeStandby: Boolean,
+    wakeNickname: String
+) {
+    val audioRms by ListeningStateManager.audioRms.collectAsState()
+    WaveformVisualizer(
+        isListening = isListening,
+        audioRms = audioRms,
+        batterySaverActive = batterySaverActive,
+        isWakeStandby = isWakeStandby,
+        wakeNickname = wakeNickname
+    )
+}
+
+@Composable
+private fun DashboardUncertaintyGaugeSection(
+    isAnalyzing: Boolean,
+    isListening: Boolean
+) {
+    val uncertaintyIntensity by ListeningStateManager.uncertaintyIntensity.collectAsState()
+    val uncertaintyLabel by ListeningStateManager.uncertaintyLabel.collectAsState()
+    UncertaintyGauge(
+        uncertaintyIntensity = uncertaintyIntensity,
+        uncertaintyLabel = uncertaintyLabel,
+        isAnalyzing = isAnalyzing,
+        isListening = isListening
+    )
+}
+
+@Composable
+private fun DashboardTranscriptFeedSection(
+    liveChatTurns: List<LiveChatTurn>,
+    conversationHistory: List<String>,
+    batterySaverActive: Boolean,
+    onInspectDoubt: (Long) -> Unit
+) {
+    val liveTranscript by ListeningStateManager.liveTranscript.collectAsState()
+    val liveTranscriptHighlight by ListeningStateManager.liveTranscriptHighlight.collectAsState()
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        if (liveChatTurns.isEmpty() && conversationHistory.isEmpty() && liveTranscript.isBlank()) {
+            Text(
+                text = "Start speaking or tap a sample conversation below to see real-time doubt recognition in action...",
+                style = MaterialTheme.typography.bodySmall.copy(
+                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f)
+                )
+            )
+        } else {
+            if (liveChatTurns.isNotEmpty()) {
+                liveChatTurns.takeLast(6).forEach { turn ->
+                    ChatTranscriptTurnRow(
+                        turn = turn,
+                        batterySaverActive = batterySaverActive,
+                        onInspectDoubt = onInspectDoubt
+                    )
+                }
+            } else {
+                conversationHistory.takeLast(4).forEach { turn ->
+                    Text(
+                        text = "• $turn",
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            fontFamily = FontFamily.SansSerif
+                        ),
+                        modifier = Modifier.padding(vertical = 2.dp)
+                    )
+                }
+            }
+
+            if (liveTranscript.isNotBlank()) {
+                val isLiveDoubt = liveTranscriptHighlight == ChatTurnHighlightState.UNCERTAIN_LIVE
+                val partialSegments = remember(liveTranscript) {
+                    DoubtSegmentHighlighter.detectLivePartialSegments(liveTranscript)
+                }
+                val liveBg by animateColorAsState(
+                    targetValue = if (isLiveDoubt) AmberWarning.copy(alpha = 0.13f) else ElectricCyan.copy(alpha = 0.08f),
+                    animationSpec = tween(250),
+                    label = "live_transcript_bg"
+                )
+                val liveBorder by animateColorAsState(
+                    targetValue = if (isLiveDoubt) AmberWarning.copy(alpha = 0.40f) else ElectricCyan.copy(alpha = 0.25f),
+                    animationSpec = tween(250),
+                    label = "live_transcript_border"
+                )
+                val liveTint = if (isLiveDoubt) AmberWarning else ElectricCyan
+                val liveAnnotated = remember(liveTranscript, partialSegments, isLiveDoubt) {
+                    if (isLiveDoubt && partialSegments.isNotEmpty()) {
+                        DoubtSegmentHighlighter.buildHighlightedDoubtAnnotatedString(
+                            text = "🎙️ $liveTranscript...",
+                            flaggedSegments = partialSegments,
+                            highlightBackground = AmberWarning.copy(alpha = 0.28f),
+                            highlightForeground = AmberWarning
+                        )
+                    } else {
+                        null
+                    }
+                }
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = liveBg,
+                    border = BorderStroke(1.dp, liveBorder),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 2.dp)
+                        .testTag("live_partial_transcript_row")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(liveTint)
+                        )
+                        if (liveAnnotated != null) {
+                            Text(
+                                text = liveAnnotated,
+                                style = MaterialTheme.typography.bodyMedium.copy(
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    fontWeight = FontWeight.Medium
+                                ),
+                                modifier = Modifier.weight(1f)
+                            )
+                        } else {
+                            Text(
+                                text = "🎙️ $liveTranscript...",
+                                style = MaterialTheme.typography.bodyMedium.copy(
+                                    color = liveTint,
+                                    fontWeight = FontWeight.Medium
+                                ),
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                        if (isLiveDoubt) {
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = AmberWarning.copy(alpha = 0.18f),
+                                modifier = Modifier.testTag("live_partial_doubt_indicator")
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.chat_live_doubt_signal),
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        color = AmberWarning,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 10.sp
+                                    ),
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

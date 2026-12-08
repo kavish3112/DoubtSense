@@ -31,7 +31,8 @@ object ClipboardHelper {
         context: Context,
         text: String,
         label: String = "DoubtSense Answer",
-        showToast: Boolean = true
+        showToast: Boolean = true,
+        customToastMessage: String? = null
     ): Boolean {
         val cleanText = text.trim()
         if (cleanText.isBlank()) return false
@@ -42,7 +43,7 @@ object ClipboardHelper {
             try {
                 Toast.makeText(
                     context,
-                    context.getString(R.string.answer_copied_toast),
+                    customToastMessage ?: context.getString(R.string.answer_copied_toast),
                     Toast.LENGTH_SHORT
                 ).show()
             } catch (_: Exception) {

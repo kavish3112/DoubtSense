@@ -73,8 +73,55 @@ service cloud.firestore {
              (!('averageDoubtIntensity' in data) || (data.averageDoubtIntensity is number && data.averageDoubtIntensity >= 0.0 && data.averageDoubtIntensity <= 1.0)) &&
              (!('peakDoubtIntensity' in data) || (data.peakDoubtIntensity is number && data.peakDoubtIntensity >= 0.0 && data.peakDoubtIntensity <= 1.0)) &&
              (!('doubtCount' in data) || (data.doubtCount is int && data.doubtCount >= 0)) &&
-             (!('summary' in data) || (data.summary is string && data.summary.size() <= 2000)) &&
-             (!('updatedAtMillis' in data) || (data.updatedAtMillis is int && data.updatedAtMillis >= 0));
+              (!('summary' in data) || (data.summary is string && data.summary.size() <= 2000)) &&
+              (!('updatedAtMillis' in data) || (data.updatedAtMillis is int && data.updatedAtMillis >= 0));
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 120)) &&
+             (!('email' in data) || (data.email is string && data.email.size() <= 254)) &&
+             data.wakeNickname is string && data.wakeNickname.size() >= 1 && data.wakeNickname.size() <= 32 &&
+             data.preferredVoiceSection is string &&
+             (data.preferredVoiceSection == 'LIVE_SENSE' || data.preferredVoiceSection == 'ANSWERS') &&
+             (!('wakeWordEnabled' in data) || data.wakeWordEnabled is bool) &&
+             (!('lockScreenAccessEnabled' in data) || data.lockScreenAccessEnabled is bool) &&
+             data.updatedAtMillis is int && data.updatedAtMillis >= 0;
+    }
+
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+
+      allow create: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       incoming().keys().hasAll([
+                         'userId', 'wakeNickname', 'preferredVoiceSection',
+                         'updatedAtMillis', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'displayName', 'email', 'wakeNickname',
+                         'preferredVoiceSection', 'wakeWordEnabled',
+                         'lockScreenAccessEnabled', 'updatedAtMillis',
+                         'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().createdAt is timestamp && incoming().createdAt <= request.time &&
+                       incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+                       isValidUserProfile(incoming(), userId);
+
+      allow update: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       isValidUserProfile(incoming(), userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'displayName', 'email', 'wakeNickname',
+                         'preferredVoiceSection', 'wakeWordEnabled',
+                         'lockScreenAccessEnabled', 'updatedAtMillis', 'updatedAt'
+                       ]);
+
+      allow delete: if isOwner(userId) && isValidId(userId);
     }
 
     match /users/{userId}/doubts/{doubtId} {

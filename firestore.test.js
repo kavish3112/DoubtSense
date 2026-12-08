@@ -260,3 +260,102 @@ test("Schema validation: rejects ghost fields, out-of-range intensity/score, inv
     })
   );
 });
+
+function validUserProfilePayload(uid = ALICE_UID, overrides = {}) {
+  return {
+    userId: uid,
+    displayName: "Alice Learner",
+    email: "alice@example.com",
+    wakeNickname: "Jarvis",
+    preferredVoiceSection: "LIVE_SENSE",
+    wakeWordEnabled: true,
+    lockScreenAccessEnabled: true,
+    updatedAtMillis: 1700000001000,
+    createdAt: new Date(Date.now() - 2000),
+    updatedAt: new Date(Date.now() - 2000),
+    ...overrides,
+  };
+}
+
+test("UserProfile: unauthenticated and cross-user reads/writes/listing are denied", async () => {
+  await testEnv.withSecurityRulesDisabled(async (context) => {
+    await context.firestore().collection("users").doc(ALICE_UID).set(validUserProfilePayload());
+  });
+
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+  await assertFails(unauthDb.collection("users").doc(ALICE_UID).get());
+  await assertFails(unauthDb.collection("users").get());
+  await assertFails(unauthDb.collection("users").doc(ALICE_UID).set(validUserProfilePayload()));
+
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  await assertFails(bobDb.collection("users").get());
+  await assertFails(bobDb.collection("users").doc(ALICE_UID).get());
+  await assertFails(
+    bobDb.collection("users").doc(ALICE_UID).update({
+      wakeNickname: "Hijacked",
+      updatedAtMillis: 1700000002000,
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+  await assertFails(bobDb.collection("users").doc(ALICE_UID).delete());
+});
+
+test("UserProfile: owner can create, read, update nickname/preferences, and delete", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const profileRef = aliceDb.collection("users").doc(ALICE_UID);
+
+  await assertSucceeds(profileRef.set(validUserProfilePayload()));
+  await assertSucceeds(profileRef.get());
+
+  await assertSucceeds(
+    profileRef.update({
+      wakeNickname: "Nova",
+      preferredVoiceSection: "ANSWERS",
+      updatedAtMillis: 1700000005000,
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+
+  await assertSucceeds(profileRef.delete());
+});
+
+test("UserProfile: rejects spoofing, ghost fields, oversized/blank nicknames, invalid section, and immutable field mutation", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const profileRef = aliceDb.collection("users").doc(ALICE_UID);
+
+  // Spoofed userId
+  await assertFails(profileRef.set(validUserProfilePayload(BOB_UID)));
+
+  // Ghost field
+  await assertFails(profileRef.set(validUserProfilePayload(ALICE_UID, { isAdmin: true })));
+
+  // Blank or >32 char nickname
+  await assertFails(profileRef.set(validUserProfilePayload(ALICE_UID, { wakeNickname: "" })));
+  await assertFails(profileRef.set(validUserProfilePayload(ALICE_UID, { wakeNickname: "A".repeat(33) })));
+
+  // Invalid preferredVoiceSection enum
+  await assertFails(
+    profileRef.set(validUserProfilePayload(ALICE_UID, { preferredVoiceSection: "UNKNOWN" }))
+  );
+
+  // Future timestamp
+  await assertFails(
+    profileRef.set(validUserProfilePayload(ALICE_UID, { updatedAt: new Date(Date.now() + 60000) }))
+  );
+
+  // Valid create, then immutable createdAt / userId update fails
+  await assertSucceeds(profileRef.set(validUserProfilePayload()));
+  await assertFails(
+    profileRef.update({
+      userId: BOB_UID,
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+  await assertFails(
+    profileRef.update({
+      createdAt: new Date(1600000000000),
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+});
+
