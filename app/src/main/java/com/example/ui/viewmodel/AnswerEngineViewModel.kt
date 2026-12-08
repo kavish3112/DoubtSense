@@ -230,6 +230,26 @@ class AnswerEngineViewModel(
         voiceCaptureManager.startCapture(preferDirectAudio = _preferDirectAudioCapture.value)
     }
 
+    /**
+     * Explicitly captures microphone audio via AudioRecord (16kHz PCM -> WAV) and sends the
+     * recorded audio to the Speech-to-Text API endpoint once recording is stopped.
+     */
+    fun startDirectAudioRecording() {
+        activeJob?.cancel()
+        _preferDirectAudioCapture.value = true
+        val app = getApplication<Application>()
+        if (ListeningStateManager.answerMicActive.value) {
+            ListeningStateManager.stopAnswerSectionListening(app, playStopCue = false)
+        }
+        if (BatteryMonitor.shouldPauseBackgroundListening(app)) {
+            _voiceCommandFeedback.value = "Battery Saver active: paused background listening at low battery"
+        }
+        voiceCaptureManager.startCapture(
+            preferDirectAudio = true,
+            autoStopOnSilence = false
+        )
+    }
+
     fun startFollowUpCapture(existingResult: AnswerEngineResult) {
         _followUpParentContext.value = listOf(
             "Previous question: ${existingResult.query}",

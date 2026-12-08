@@ -65,10 +65,15 @@ class LiveVoiceCaptureManager(
     @Volatile
     private var activeMode: CaptureMode = CaptureMode.SPEECH_RECOGNIZER
 
+    @Volatile
+    private var autoStopSilenceEnabled: Boolean = true
+
     enum class CaptureMode(val displayLabel: String) {
         SPEECH_RECOGNIZER("Live Speech-to-Text"),
         AUDIO_RECORD_WAV("Direct Mic Audio (WAV)")
     }
+
+    fun isActivelyCapturing(): Boolean = isCapturing
 
     fun hasRecordAudioPermission(): Boolean {
         return ContextCompat.checkSelfPermission(
@@ -77,7 +82,10 @@ class LiveVoiceCaptureManager(
         ) == PackageManager.PERMISSION_GRANTED
     }
 
-    fun startCapture(preferDirectAudio: Boolean = false) {
+    fun startCapture(
+        preferDirectAudio: Boolean = false,
+        autoStopOnSilence: Boolean = true
+    ) {
         if (!hasRecordAudioPermission()) {
             listener.onCaptureError("Microphone permission is required to capture live audio.")
             return
@@ -85,6 +93,7 @@ class LiveVoiceCaptureManager(
 
         stopAllInternal()
         isCapturing = true
+        autoStopSilenceEnabled = autoStopOnSilence
 
         val recognizerAvailable = SpeechRecognizer.isRecognitionAvailable(appContext)
         if (!preferDirectAudio && recognizerAvailable) {
@@ -320,7 +329,7 @@ class LiveVoiceCaptureManager(
                             mainHandler.post { finishDirectAudioRecordAndDeliver() }
                             break
                         }
-                        if (heardSpeech && (now - lastSpeechAtMs >= silenceAutoStopMs) && (now - startTimeMs >= 1_600L)) {
+                        if (autoStopSilenceEnabled && heardSpeech && (now - lastSpeechAtMs >= silenceAutoStopMs) && (now - startTimeMs >= 1_600L)) {
                             mainHandler.post { finishDirectAudioRecordAndDeliver() }
                             break
                         }

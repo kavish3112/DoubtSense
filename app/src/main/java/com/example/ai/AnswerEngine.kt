@@ -128,7 +128,8 @@ data class AnswerEngineResult(
  */
 class AnswerEngine(
     private val contextAnalysisService: ContextAnalysisService = ContextAnalysisService(),
-    private val localAnalysisProvider: ((String, List<String>, Boolean) -> ContextAnalysisResult)? = null
+    private val localAnalysisProvider: ((String, List<String>, Boolean) -> ContextAnalysisResult)? = null,
+    private val audioTranscriptionProvider: (suspend (ByteArray) -> String)? = null
 ) {
 
     private val audioTranscriptionSystemPrompt = content {
@@ -248,6 +249,15 @@ class AnswerEngine(
     suspend fun transcribeAudio(wavBytes: ByteArray): String = withContext(Dispatchers.IO) {
         if (wavBytes.size <= 44) {
             throw IllegalArgumentException("Recorded audio buffer is empty. Please speak clearly and try again.")
+        }
+        if (wavBytes.size > 20 * 1024 * 1024) {
+            throw IllegalArgumentException("Recorded audio exceeds 20 MB limit. Please record a shorter clip.")
+        }
+
+        audioTranscriptionProvider?.let { provider ->
+            val provided = provider.invoke(wavBytes).trim()
+            if (provided.isNotBlank()) return@withContext provided
+            throw IllegalStateException("No speech was recognized in the audio recording. Please try again.")
         }
 
         val audioPrompt = content {

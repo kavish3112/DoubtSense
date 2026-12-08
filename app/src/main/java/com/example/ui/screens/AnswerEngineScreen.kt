@@ -192,6 +192,7 @@ fun AnswerEngineScreen(
     var selectedTagFilter by remember { mutableStateOf<String?>(null) }
     var showLanguageMenu by remember { mutableStateOf(false) }
     var pendingContinuousMicPermission by remember { mutableStateOf(false) }
+    var pendingDirectRecordingPermission by remember { mutableStateOf(false) }
     var batteryStatus by remember {
         mutableStateOf(
             com.example.util.DeviceBatteryStatus(
@@ -227,14 +228,23 @@ fun AnswerEngineScreen(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (granted) {
-            if (pendingContinuousMicPermission) {
-                pendingContinuousMicPermission = false
-                ListeningStateManager.startAnswerSectionListening(context)
-            } else {
-                viewModel.startMicrophoneCapture()
+            when {
+                pendingContinuousMicPermission -> {
+                    pendingContinuousMicPermission = false
+                    pendingDirectRecordingPermission = false
+                    ListeningStateManager.startAnswerSectionListening(context)
+                }
+                pendingDirectRecordingPermission -> {
+                    pendingDirectRecordingPermission = false
+                    viewModel.startDirectAudioRecording()
+                }
+                else -> {
+                    viewModel.startMicrophoneCapture()
+                }
             }
         } else {
             pendingContinuousMicPermission = false
+            pendingDirectRecordingPermission = false
             val showRationale = findActivityFromContext(context)?.let {
                 ActivityCompat.shouldShowRequestPermissionRationale(it, Manifest.permission.RECORD_AUDIO)
             } ?: true
@@ -657,6 +667,53 @@ fun AnswerEngineScreen(
                                     )
                                 }
                             }
+                        }
+
+                        // Explicit Start Recording / Stop Recording API Speech-to-Text Action Button
+                        Button(
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                if (isListening) {
+                                    viewModel.stopMicrophoneAndAnswer()
+                                } else if (!isBusy) {
+                                    if (viewModel.hasRecordPermission()) {
+                                        viewModel.startDirectAudioRecording()
+                                    } else {
+                                        pendingContinuousMicPermission = false
+                                        pendingDirectRecordingPermission = true
+                                        audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                    }
+                                }
+                            },
+                            enabled = !isBusy,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (isListening) RoseError else ElectricCyan,
+                                contentColor = if (isListening) Color.White else Slate950
+                            ),
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .minimumInteractiveComponentSize()
+                                .testTag("start_recording_button")
+                        ) {
+                            Icon(
+                                imageVector = if (isListening) Icons.Default.Stop else Icons.Default.Mic,
+                                contentDescription = if (isListening) {
+                                    stringResource(R.string.cd_stop_recording)
+                                } else {
+                                    stringResource(R.string.cd_start_recording)
+                                },
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = if (isListening) {
+                                    stringResource(R.string.action_stop_recording)
+                                } else {
+                                    stringResource(R.string.action_start_recording)
+                                },
+                                fontWeight = FontWeight.Bold
+                            )
                         }
 
                         AnimatedVisibility(visible = isListening) {

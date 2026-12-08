@@ -4678,6 +4678,213 @@ class ExampleRobolectricTest {
     composeTestRule.onNodeWithTag("highlight_turn_card_101").assertIsDisplayed()
     composeTestRule.onNodeWithTag("highlight_turn_card_102").assertDoesNotExist()
   }
+
+  @Test
+  @Config(sdk = [34], qualifiers = "w411dp-h915dp")
+  fun `answerEngineScreen startRecording button engages direct audio capture and converts WAV via STT endpoint`() {
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    app.getSharedPreferences("doubtsense_prefs", Context.MODE_PRIVATE).edit().clear().apply()
+    com.example.util.AppPreferencesManager.init(app)
+    Shadows.shadowOf(app).grantPermissions(Manifest.permission.RECORD_AUDIO)
+
+    var receivedWavSize = 0
+    val testEngine = com.example.ai.AnswerEngine(
+      localAnalysisProvider = { query, ctx, factCheck ->
+        com.example.ai.OfflineKnowledgeBase.matchBuiltInKnowledge(query, ctx, factCheck)
+          ?: error("Expected built-in STEM match for '$query'")
+      },
+      audioTranscriptionProvider = { wavBytes ->
+        receivedWavSize = wavBytes.size
+        "Why does warm air rise?"
+      }
+    )
+    val viewModel = com.example.ui.viewmodel.AnswerEngineViewModel(app, testEngine)
+
+    composeTestRule.setContent {
+      MyApplicationTheme {
+        com.example.ui.screens.AnswerEngineScreen(viewModel = viewModel)
+      }
+    }
+    composeTestRule.waitForIdle()
+
+    composeTestRule.onNodeWithTag("answer_engine_screen")
+      .performScrollToNode(hasTestTag("start_recording_button"))
+    composeTestRule.onNodeWithTag("start_recording_button")
+      .assertIsDisplayed()
+      .assertTextContains("Start Recording", substring = true)
+
+    // Tapping Start Recording requests direct audio capture mode
+    composeTestRule.onNodeWithTag("start_recording_button").performClick()
+    composeTestRule.waitForIdle()
+    assertTrue(viewModel.preferDirectAudioCapture.value)
+
+    // Simulate active direct WAV capture state -> button toggles to Stop Recording
+    composeTestRule.runOnUiThread {
+      viewModel.captureListener.onCaptureStarted("Direct Mic Audio (WAV)")
+      viewModel.captureListener.onAudioLevelChanged(0.62f)
+    }
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithTag("start_recording_button")
+      .assertTextContains("Stop Recording", substring = true)
+
+    // Simulate stopping capture and delivering 16kHz RIFF WAV audio bytes to STT API
+    val pcmBytes = com.example.audio.AudioWavEncoder.shortsToLittleEndianBytes(
+      ShortArray(320) { idx -> ((idx % 20) * 300).toShort() }
+    )
+    val sampleWav = com.example.audio.AudioWavEncoder.encodePcm16ToWav(pcmBytes)
+    composeTestRule.runOnUiThread {
+      viewModel.captureListener.onWavAudioReady(sampleWav)
+    }
+
+    composeTestRule.waitUntil(timeoutMillis = 10_000L) {
+      Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+      viewModel.uiState.value is com.example.ui.viewmodel.AnswerEngineUiState.Success ||
+        viewModel.uiState.value is com.example.ui.viewmodel.AnswerEngineUiState.Error
+    }
+
+    assertEquals(sampleWav.size, receivedWavSize)
+    assertTrue(
+      "Expected Success after STT conversion, got ${viewModel.uiState.value}",
+      viewModel.uiState.value is com.example.ui.viewmodel.AnswerEngineUiState.Success
+    )
+    composeTestRule.onNodeWithTag("answer_engine_screen")
+      .performScrollToNode(hasTestTag("answer_engine_result_card"))
+    composeTestRule.onNodeWithTag("answer_engine_echoed_query")
+      .performScrollTo()
+      .assertTextContains("Why does warm air rise?", substring = true)
+  }
+
+  @Test
+  @Config(sdk = [34], qualifiers = "w411dp-h915dp")
+  fun `dashboardScreen startRecording button renders and sends WAV to STT endpoint`() {
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    app.getSharedPreferences("doubtsense_prefs", Context.MODE_PRIVATE).edit().clear().apply()
+    com.example.util.AppPreferencesManager.init(app)
+    ListeningStateManager.initRepository(app)
+    ListeningStateManager.clearTranscript()
+    ListeningStateManager.stopWakeWordStandby(app, playStopCue = false)
+    com.example.util.AppPreferencesManager.setWakeWordEnabled(app, false)
+    Shadows.shadowOf(app).grantPermissions(Manifest.permission.RECORD_AUDIO)
+
+    var transcribedWavBytesCount = 0
+    ListeningStateManager.customAudioTranscriber = { wavBytes ->
+      transcribedWavBytesCount = wavBytes.size
+      "How does natural selection drive adaptation?"
+    }
+
+    try {
+      composeTestRule.setContent {
+        MyApplicationTheme {
+          com.example.ui.screens.DashboardScreen(onNavigateToHistory = {})
+        }
+      }
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithTag("dashboard_lazy_column")
+        .performScrollToNode(hasTestTag("dashboard_start_recording_button"))
+      composeTestRule.onNodeWithTag("dashboard_start_recording_button")
+        .assertIsDisplayed()
+        .assertTextContains("Start Recording", substring = true)
+
+      composeTestRule.runOnUiThread {
+        ListeningStateManager.chatCaptureListener.onCaptureStarted("Direct Mic Audio (WAV)")
+        ListeningStateManager.chatCaptureListener.onAudioLevelChanged(0.60f)
+      }
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithTag("chat_voice_recording_bar").assertIsDisplayed()
+      composeTestRule.onNodeWithTag("dashboard_start_recording_button")
+        .assertTextContains("Stop Recording", substring = true)
+
+      val pcmBytes = com.example.audio.AudioWavEncoder.shortsToLittleEndianBytes(
+        ShortArray(320) { idx -> ((idx % 25) * 240).toShort() }
+      )
+      val sampleWav = com.example.audio.AudioWavEncoder.encodePcm16ToWav(pcmBytes)
+      composeTestRule.runOnUiThread {
+        ListeningStateManager.chatCaptureListener.onWavAudioReady(sampleWav)
+      }
+
+      composeTestRule.waitUntil(timeoutMillis = 10_000L) {
+        Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+        ListeningStateManager.liveChatTurns.value.any {
+          it.text.contains("natural selection", ignoreCase = true)
+        }
+      }
+
+      assertEquals(sampleWav.size, transcribedWavBytesCount)
+    } finally {
+      ListeningStateManager.customAudioTranscriber = null
+      ListeningStateManager.clearTranscript()
+    }
+  }
+
+  @Test
+  @Config(sdk = [34], qualifiers = "w411dp-h915dp")
+  fun `realtimeDoubtHighlightScreen startRecording button sends WAV to STT and highlights converted speech`() {
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    app.getSharedPreferences("doubtsense_prefs", Context.MODE_PRIVATE).edit().clear().apply()
+    com.example.util.AppPreferencesManager.init(app)
+    ListeningStateManager.initRepository(app)
+    ListeningStateManager.clearTranscript()
+    ListeningStateManager.stopWakeWordStandby(app, playStopCue = false)
+    com.example.util.AppPreferencesManager.setWakeWordEnabled(app, false)
+    Shadows.shadowOf(app).grantPermissions(Manifest.permission.RECORD_AUDIO)
+
+    var transcribedWavBytesCount = 0
+    ListeningStateManager.customAudioTranscriber = { wavBytes ->
+      transcribedWavBytesCount = wavBytes.size
+      "I'm not sure why ATP synthase needs a proton gradient?"
+    }
+
+    try {
+      composeTestRule.setContent {
+        MyApplicationTheme {
+          com.example.ui.screens.RealtimeDoubtHighlightScreen(onBack = {})
+        }
+      }
+      composeTestRule.waitForIdle()
+
+      composeTestRule.onNodeWithTag("highlight_start_recording_button")
+        .assertIsDisplayed()
+        .assertTextContains("Start Recording", substring = true)
+
+      // Simulate active recording banner + Stop Recording button state
+      composeTestRule.runOnUiThread {
+        ListeningStateManager.chatCaptureListener.onCaptureStarted("Direct Mic Audio (WAV)")
+        ListeningStateManager.chatCaptureListener.onAudioLevelChanged(0.55f)
+        ListeningStateManager.chatCaptureListener.onElapsedSecondsChanged(2)
+      }
+      composeTestRule.waitForIdle()
+
+      composeTestRule.onNodeWithTag("highlight_recording_banner").assertIsDisplayed()
+      composeTestRule.onNodeWithTag("highlight_start_recording_button")
+        .assertTextContains("Stop Recording", substring = true)
+
+      // Deliver encoded WAV bytes -> converted speech-to-text -> finalized turn with highlighted markers
+      val pcmBytes = com.example.audio.AudioWavEncoder.shortsToLittleEndianBytes(
+        ShortArray(320) { idx -> ((idx % 25) * 250).toShort() }
+      )
+      val sampleWav = com.example.audio.AudioWavEncoder.encodePcm16ToWav(pcmBytes)
+      composeTestRule.runOnUiThread {
+        ListeningStateManager.chatCaptureListener.onWavAudioReady(sampleWav)
+      }
+
+      composeTestRule.waitUntil(timeoutMillis = 10_000L) {
+        Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+        ListeningStateManager.liveChatTurns.value.any {
+          it.text.contains("ATP synthase", ignoreCase = true)
+        }
+      }
+
+      assertEquals(sampleWav.size, transcribedWavBytesCount)
+      val recordedTurn = ListeningStateManager.liveChatTurns.value.first {
+        it.text.contains("ATP synthase", ignoreCase = true)
+      }
+      composeTestRule.onNodeWithTag("highlight_turn_card_${recordedTurn.id}").assertIsDisplayed()
+      composeTestRule.onNodeWithTag("highlight_turn_marker_${recordedTurn.id}_0").assertIsDisplayed()
+    } finally {
+      ListeningStateManager.customAudioTranscriber = null
+      ListeningStateManager.clearTranscript()
+    }
+  }
 }
 
 

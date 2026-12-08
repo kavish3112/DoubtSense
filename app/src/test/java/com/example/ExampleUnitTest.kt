@@ -2224,4 +2224,50 @@ class ExampleUnitTest {
     assertFalse(neutralAnalysis.hasUncertaintySignals)
     assertTrue(neutralAnalysis.markers.isEmpty())
   }
+
+  @Test
+  fun answerEngine_transcribeAudio_validatesPayloadAndConvertsWavToText() {
+    val pcmSamples = ShortArray(320) { idx -> ((idx % 40) * 200).toShort() }
+    val pcmBytes = com.example.audio.AudioWavEncoder.shortsToLittleEndianBytes(pcmSamples)
+    val wavBytes = com.example.audio.AudioWavEncoder.encodePcm16ToWav(pcmBytes)
+    assertTrue(wavBytes.size > 44)
+    assertEquals('R'.code.toByte(), wavBytes[0])
+    assertEquals('I'.code.toByte(), wavBytes[1])
+    assertEquals('F'.code.toByte(), wavBytes[2])
+    assertEquals('F'.code.toByte(), wavBytes[3])
+
+    var capturedPayloadSize = 0
+    val engine = com.example.ai.AnswerEngine(
+      audioTranscriptionProvider = { incomingWav ->
+        capturedPayloadSize = incomingWav.size
+        "  Why does osmosis move across membranes?  "
+      }
+    )
+
+    val transcript = kotlinx.coroutines.runBlocking {
+      engine.transcribeAudio(wavBytes)
+    }
+    assertEquals(wavBytes.size, capturedPayloadSize)
+    assertEquals("Why does osmosis move across membranes?", transcript)
+
+    var rejectedEmpty = false
+    try {
+      kotlinx.coroutines.runBlocking {
+        engine.transcribeAudio(ByteArray(44))
+      }
+    } catch (_: IllegalArgumentException) {
+      rejectedEmpty = true
+    }
+    assertTrue("Expected empty/header-only WAV payload to throw IllegalArgumentException", rejectedEmpty)
+
+    var rejectedOversized = false
+    try {
+      kotlinx.coroutines.runBlocking {
+        engine.transcribeAudio(ByteArray(20 * 1024 * 1024 + 1))
+      }
+    } catch (_: IllegalArgumentException) {
+      rejectedOversized = true
+    }
+    assertTrue("Expected >20MB WAV payload to throw IllegalArgumentException", rejectedOversized)
+  }
 }

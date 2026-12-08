@@ -267,6 +267,8 @@ object ListeningStateManager {
     private var chatTranscriptionJob: Job? = null
     private var handsFreeRearmJob: Job? = null
 
+    internal var customAudioTranscriber: (suspend (ByteArray) -> String)? = null
+
     internal val chatCaptureListener = object : VoiceCaptureListener {
         override fun onCaptureStarted(modeLabel: String) {
             _chatVoiceInputState.value = ChatVoiceInputState.Recording(
@@ -356,7 +358,7 @@ object ListeningStateManager {
                 _chatVoiceInputState.value = ChatVoiceInputState.Transcribing
                 _statusMessage.value = "Transcribing hands-free voice question..."
                 try {
-                    val transcript = chatAnswerEngine.transcribeAudio(wavBytes).trim()
+                    val transcript = (customAudioTranscriber?.invoke(wavBytes) ?: chatAnswerEngine.transcribeAudio(wavBytes)).trim()
                     if (transcript.isBlank()) {
                         _chatVoiceInputState.value = ChatVoiceInputState.Error("No speech recognized. Please try again.")
                     } else {
@@ -413,6 +415,9 @@ object ListeningStateManager {
 
     fun initRepository(context: Context) {
         val appCtx = context.applicationContext
+        if (chatCaptureAppContext == null) {
+            chatCaptureAppContext = appCtx
+        }
         AppPreferencesManager.ensureInitialized(appCtx)
         _lowPowerMode.value = AppPreferencesManager.lowPowerMode.value
         _clarificationMode.value = AppPreferencesManager.clarificationMode.value
@@ -1416,6 +1421,34 @@ object ListeningStateManager {
         }
 
         getOrCreateChatVoiceCaptureManager(appCtx).startCapture(preferDirectAudio = false)
+    }
+
+    /**
+     * Captures raw microphone audio via AudioRecord (16kHz PCM -> WAV) and sends the
+     * recorded WAV payload to the speech-to-text API endpoint upon stop.
+     */
+    fun startDirectAudioRecording(context: Context) {
+        val appCtx = context.applicationContext
+        chatCaptureAppContext = appCtx
+        initRepository(appCtx)
+        handsFreeRearmJob?.cancel()
+
+        if (!hasRecordAudioPermission(appCtx)) {
+            _handsFreeVoiceMode.value = false
+            _chatVoiceInputState.value = ChatVoiceInputState.PermissionDenied(permanentlyDenied = false)
+            return
+        }
+
+        if (_listeningState.value == ListeningState.LISTENING) {
+            pauseListening(appCtx)
+        } else if (_wakeStandbyActive.value) {
+            pauseWakeServiceForMicHandoff(appCtx)
+        }
+
+        getOrCreateChatVoiceCaptureManager(appCtx).startCapture(
+            preferDirectAudio = true,
+            autoStopOnSilence = false
+        )
     }
 
     fun stopChatVoiceInput() {

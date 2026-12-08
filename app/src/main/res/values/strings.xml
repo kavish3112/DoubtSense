@@ -148,4 +148,9 @@
     <string name="cd_highlight_clear_stream">Clear processed transcript stream</string>
     <string name="highlight_sample_doubt">I\'m not sure why ATP synthase needs a proton gradient?</string>
     <string name="highlight_sample_ambiguous">Wait, how does that ensemble voting actually resolve ties?</string>
+    <string name="action_start_recording">Start Recording</string>
+    <string name="action_stop_recording">Stop Recording</string>
+    <string name="cd_start_recording">Start recording microphone audio for speech-to-text conversion</string>
+    <string name="cd_stop_recording">Stop recording and send audio to speech-to-text API</string>
+    <string name="recording_sending_to_api">Sending captured audio to speech-to-text API…</string>
 </resources>

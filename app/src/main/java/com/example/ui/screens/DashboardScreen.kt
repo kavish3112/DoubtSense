@@ -215,6 +215,7 @@ fun DashboardScreen(
 
     var manualInputText by remember { mutableStateOf("") }
     var pendingHandsFreeActivation by remember { mutableStateOf(false) }
+    var pendingDirectRecordingActivation by remember { mutableStateOf(false) }
     var hasMicPermission by remember {
         mutableStateOf(
             ContextCompat.checkSelfPermission(
@@ -280,11 +281,13 @@ fun DashboardScreen(
         hasMicPermission = micGranted
         if (micGranted) {
             val enableHandsFree = pendingHandsFreeActivation
+            val startDirectRecording = pendingDirectRecordingActivation
             pendingHandsFreeActivation = false
-            if (enableHandsFree) {
-                ListeningStateManager.setHandsFreeVoiceMode(true, context)
-            } else {
-                ListeningStateManager.onChatMicPermissionResult(
+            pendingDirectRecordingActivation = false
+            when {
+                enableHandsFree -> ListeningStateManager.setHandsFreeVoiceMode(true, context)
+                startDirectRecording -> ListeningStateManager.startDirectAudioRecording(context)
+                else -> ListeningStateManager.onChatMicPermissionResult(
                     granted = true,
                     shouldShowRationale = true,
                     context = context,
@@ -293,6 +296,7 @@ fun DashboardScreen(
             }
         } else {
             pendingHandsFreeActivation = false
+            pendingDirectRecordingActivation = false
             val showRationale = findHostActivity(context)?.let {
                 ActivityCompat.shouldShowRequestPermissionRationale(it, Manifest.permission.RECORD_AUDIO)
             } ?: true
@@ -1193,10 +1197,59 @@ fun DashboardScreen(
                         val hasLivePartialText by remember {
                             ListeningStateManager.liveTranscript.map { it.isNotBlank() }.distinctUntilChanged()
                         }.collectAsState(initial = false)
+                        val isRecordingAudioForStt = chatVoiceState is ChatVoiceInputState.Recording
+                        val isTranscribingAudioForStt = chatVoiceState is ChatVoiceInputState.Transcribing
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
+                            Button(
+                                onClick = {
+                                    if (isRecordingAudioForStt) {
+                                        ListeningStateManager.stopChatVoiceInput()
+                                    } else if (!isTranscribingAudioForStt) {
+                                        val grantedNow = ListeningStateManager.hasRecordAudioPermission(context)
+                                        hasMicPermission = grantedNow
+                                        if (grantedNow) {
+                                            ListeningStateManager.startDirectAudioRecording(context)
+                                        } else {
+                                            pendingHandsFreeActivation = false
+                                            pendingDirectRecordingActivation = true
+                                            chatMicPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                        }
+                                    }
+                                },
+                                enabled = !isTranscribingAudioForStt,
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (isRecordingAudioForStt) RoseError else ElectricCyan,
+                                    contentColor = if (isRecordingAudioForStt) Color.White else Slate950
+                                ),
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("dashboard_start_recording_button")
+                            ) {
+                                Icon(
+                                    imageVector = if (isRecordingAudioForStt) Icons.Default.Stop else Icons.Default.Mic,
+                                    contentDescription = if (isRecordingAudioForStt) {
+                                        stringResource(R.string.cd_stop_recording)
+                                    } else {
+                                        stringResource(R.string.cd_start_recording)
+                                    },
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = if (isRecordingAudioForStt) {
+                                        stringResource(R.string.action_stop_recording)
+                                    } else {
+                                        stringResource(R.string.action_start_recording)
+                                    },
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+
                             OutlinedButton(
                                 onClick = onOpenRealtimeHighlighter,
                                 border = BorderStroke(1.dp, ElectricCyan.copy(alpha = 0.45f)),

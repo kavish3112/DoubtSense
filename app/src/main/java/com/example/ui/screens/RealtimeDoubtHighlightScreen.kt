@@ -1,5 +1,14 @@
 package com.example.ui.screens
 
+import android.Manifest
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
@@ -43,16 +52,22 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.HelpOutline
 import androidx.compose.material.icons.filled.Lightbulb
+import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Psychology
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
@@ -65,6 +80,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.core.app.ActivityCompat
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -88,6 +104,7 @@ import androidx.compose.ui.window.DialogProperties
 import com.example.R
 import com.example.data.model.DoubtItem
 import com.example.service.ChatTurnHighlightState
+import com.example.service.ChatVoiceInputState
 import com.example.service.ListeningState
 import com.example.service.ListeningStateManager
 import com.example.service.LiveChatTurn
@@ -122,7 +139,8 @@ data class RealtimeHighlightUiState(
     val isAnalyzing: Boolean = false,
     val listeningState: ListeningState = ListeningState.IDLE,
     val turns: List<LiveChatTurn> = emptyList(),
-    val selectedDoubtForDetail: DoubtItem? = null
+    val selectedDoubtForDetail: DoubtItem? = null,
+    val chatVoiceState: ChatVoiceInputState = ChatVoiceInputState.Idle
 )
 
 @Composable
@@ -139,8 +157,33 @@ fun RealtimeDoubtHighlightScreen(
     val listeningState by ListeningStateManager.listeningState.collectAsState()
     val liveChatTurns by ListeningStateManager.liveChatTurns.collectAsState()
     val selectedDoubtForDetail by ListeningStateManager.selectedDoubtForDetail.collectAsState()
+    val chatVoiceState by ListeningStateManager.chatVoiceInputState.collectAsState()
 
     var draftInput by remember { mutableStateOf("") }
+    var pendingDirectRecording by remember { mutableStateOf(false) }
+
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val shouldStart = pendingDirectRecording
+        pendingDirectRecording = false
+        if (granted) {
+            ListeningStateManager.refreshChatMicPermissionState(context)
+            if (shouldStart) {
+                ListeningStateManager.startDirectAudioRecording(context)
+            }
+        } else {
+            val showRationale = findHighlightHostActivity(context)?.let {
+                ActivityCompat.shouldShowRequestPermissionRationale(it, Manifest.permission.RECORD_AUDIO)
+            } ?: true
+            ListeningStateManager.onChatMicPermissionResult(
+                granted = false,
+                shouldShowRationale = showRationale,
+                context = context,
+                startImmediately = false
+            )
+        }
+    }
 
     val uiState = remember(
         livePartialText,
@@ -150,7 +193,8 @@ fun RealtimeDoubtHighlightScreen(
         isAnalyzing,
         listeningState,
         liveChatTurns,
-        selectedDoubtForDetail
+        selectedDoubtForDetail,
+        chatVoiceState
     ) {
         RealtimeHighlightUiState(
             livePartialText = livePartialText,
@@ -160,7 +204,8 @@ fun RealtimeDoubtHighlightScreen(
             isAnalyzing = isAnalyzing,
             listeningState = listeningState,
             turns = liveChatTurns,
-            selectedDoubtForDetail = selectedDoubtForDetail
+            selectedDoubtForDetail = selectedDoubtForDetail,
+            chatVoiceState = chatVoiceState
         )
     }
 
@@ -199,6 +244,30 @@ fun RealtimeDoubtHighlightScreen(
             draftInput = ""
             ListeningStateManager.clearTranscript()
         },
+        onStartRecording = {
+            if (ListeningStateManager.hasRecordAudioPermission(context)) {
+                ListeningStateManager.startDirectAudioRecording(context)
+            } else {
+                pendingDirectRecording = true
+                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            }
+        },
+        onStopRecording = {
+            ListeningStateManager.stopChatVoiceInput()
+        },
+        onCancelRecording = {
+            ListeningStateManager.cancelChatVoiceInput()
+        },
+        onRequestMicPermission = {
+            pendingDirectRecording = true
+            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        },
+        onOpenAppSettings = {
+            openHighlightAppSettings(context)
+        },
+        onDismissVoiceBanner = {
+            ListeningStateManager.dismissChatMicBanner()
+        },
         onBack = onBack,
         modifier = modifier
     )
@@ -215,6 +284,12 @@ fun RealtimeDoubtHighlightContent(
     onDismissDoubtDetail: () -> Unit = {},
     onAskClarification: (String, DoubtItem) -> Unit = { _, _ -> },
     onClearStream: () -> Unit = {},
+    onStartRecording: () -> Unit = {},
+    onStopRecording: () -> Unit = {},
+    onCancelRecording: () -> Unit = {},
+    onRequestMicPermission: () -> Unit = {},
+    onOpenAppSettings: () -> Unit = {},
+    onDismissVoiceBanner: () -> Unit = {},
     onBack: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
@@ -554,7 +629,266 @@ fun RealtimeDoubtHighlightContent(
                 }
             }
 
-            // Real-Time Input & Live Highlight Composer
+            // Voice Recording Status & Permission / API Conversion Feedback
+            val activeRecording = uiState.chatVoiceState as? ChatVoiceInputState.Recording
+            val isTranscribingVoice = uiState.chatVoiceState is ChatVoiceInputState.Transcribing
+            val voiceErrorState = uiState.chatVoiceState as? ChatVoiceInputState.Error
+            val permissionDeniedState = uiState.chatVoiceState as? ChatVoiceInputState.PermissionDenied
+
+            AnimatedVisibility(
+                visible = permissionDeniedState != null ||
+                    activeRecording != null ||
+                    isTranscribingVoice ||
+                    voiceErrorState != null,
+                enter = fadeIn() + expandVertically(),
+                exit = fadeOut() + shrinkVertically()
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    permissionDeniedState?.let { denied ->
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = RoseError.copy(alpha = 0.12f),
+                            border = BorderStroke(1.dp, RoseError.copy(alpha = 0.42f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("highlight_mic_permission_banner")
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.chat_mic_permission_title),
+                                        style = MaterialTheme.typography.labelMedium.copy(
+                                            color = RoseError,
+                                            fontWeight = FontWeight.Bold
+                                        ),
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    IconButton(
+                                        onClick = onDismissVoiceBanner,
+                                        modifier = Modifier
+                                            .size(48.dp)
+                                            .testTag("highlight_dismiss_permission_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Close,
+                                            contentDescription = stringResource(R.string.cd_dismiss_mic_permission),
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = if (denied.permanentlyDenied) {
+                                        stringResource(R.string.chat_mic_permission_permanently_denied)
+                                    } else {
+                                        stringResource(R.string.chat_mic_permission_rationale)
+                                    },
+                                    style = MaterialTheme.typography.bodySmall.copy(
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                )
+                                if (denied.permanentlyDenied) {
+                                    FilledTonalButton(
+                                        onClick = onOpenAppSettings,
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .testTag("highlight_open_settings_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Settings,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(stringResource(R.string.action_open_app_settings))
+                                    }
+                                } else {
+                                    Button(
+                                        onClick = onRequestMicPermission,
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = ElectricCyan,
+                                            contentColor = Slate950
+                                        ),
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .testTag("highlight_grant_mic_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Mic,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = stringResource(R.string.action_grant_mic_permission),
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    activeRecording?.let { rec ->
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = ElectricCyan.copy(alpha = 0.12f),
+                            border = BorderStroke(1.dp, ElectricCyan.copy(alpha = 0.5f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("highlight_recording_banner")
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(9.dp)
+                                            .clip(CircleShape)
+                                            .background(RoseError)
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "Recording Mic Audio • ${rec.elapsedSeconds}s (${rec.modeLabel})",
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                color = ElectricCyan,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        )
+                                        if (rec.partialTranscript.isNotBlank()) {
+                                            Text(
+                                                text = rec.partialTranscript,
+                                                style = MaterialTheme.typography.bodySmall.copy(
+                                                    color = MaterialTheme.colorScheme.onSurface
+                                                ),
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                    IconButton(
+                                        onClick = onStopRecording,
+                                        modifier = Modifier
+                                            .size(48.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(EmeraldSuccess.copy(alpha = 0.18f))
+                                            .testTag("highlight_stop_recording_inline_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Check,
+                                            contentDescription = stringResource(R.string.cd_stop_recording),
+                                            tint = EmeraldSuccess
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = onCancelRecording,
+                                        modifier = Modifier
+                                            .size(48.dp)
+                                            .testTag("highlight_cancel_recording_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Close,
+                                            contentDescription = stringResource(R.string.chat_voice_cancel_cd),
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                                LinearProgressIndicator(
+                                    progress = { rec.audioLevel.coerceIn(0.08f, 1f) },
+                                    color = ElectricCyan,
+                                    trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(4.dp)
+                                        .clip(RoundedCornerShape(2.dp))
+                                )
+                            }
+                        }
+                    }
+
+                    if (isTranscribingVoice) {
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = AmberWarning.copy(alpha = 0.12f),
+                            border = BorderStroke(1.dp, AmberWarning.copy(alpha = 0.45f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("highlight_transcribing_banner")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = AmberWarning
+                                )
+                                Text(
+                                    text = stringResource(R.string.recording_sending_to_api),
+                                    style = MaterialTheme.typography.bodySmall.copy(
+                                        color = AmberWarning,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                )
+                            }
+                        }
+                    }
+
+                    voiceErrorState?.let { err ->
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = RoseError.copy(alpha = 0.12f),
+                            border = BorderStroke(1.dp, RoseError.copy(alpha = 0.38f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("highlight_recording_error_banner")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = err.message,
+                                    style = MaterialTheme.typography.bodySmall.copy(color = RoseError),
+                                    modifier = Modifier.weight(1f)
+                                )
+                                IconButton(
+                                    onClick = onDismissVoiceBanner,
+                                    modifier = Modifier.size(48.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Close,
+                                        contentDescription = stringResource(R.string.cd_dismiss_mic_permission),
+                                        tint = RoseError
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Real-Time Input, Start Recording Button & Live Highlight Composer
             Surface(
                 shape = RoundedCornerShape(18.dp),
                 color = MaterialTheme.colorScheme.surface,
@@ -564,66 +898,115 @@ fun RealtimeDoubtHighlightContent(
                     .fillMaxWidth()
                     .padding(bottom = 12.dp)
             ) {
-                Row(
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 10.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    OutlinedTextField(
-                        value = draftInput,
-                        onValueChange = onDraftChange,
-                        placeholder = {
-                            Text(
-                                text = stringResource(R.string.highlight_input_placeholder),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                fontSize = 13.sp
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = {
+                                if (activeRecording != null) {
+                                    onStopRecording()
+                                } else {
+                                    onStartRecording()
+                                }
+                            },
+                            enabled = !isTranscribingVoice,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (activeRecording != null) RoseError else ElectricCyan,
+                                contentColor = if (activeRecording != null) Color.White else Slate950
+                            ),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("highlight_start_recording_button")
+                        ) {
+                            Icon(
+                                imageVector = if (activeRecording != null) Icons.Default.Stop else Icons.Default.Mic,
+                                contentDescription = if (activeRecording != null) {
+                                    stringResource(R.string.cd_stop_recording)
+                                } else {
+                                    stringResource(R.string.cd_start_recording)
+                                }
                             )
-                        },
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                        keyboardActions = KeyboardActions(
-                            onSend = {
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = if (activeRecording != null) {
+                                    stringResource(R.string.action_stop_recording)
+                                } else {
+                                    stringResource(R.string.action_start_recording)
+                                },
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = draftInput,
+                            onValueChange = onDraftChange,
+                            placeholder = {
+                                Text(
+                                    text = stringResource(R.string.highlight_input_placeholder),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    fontSize = 13.sp
+                                )
+                            },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                            keyboardActions = KeyboardActions(
+                                onSend = {
+                                    if (draftInput.isNotBlank()) {
+                                        onSubmitDraft(draftInput)
+                                    }
+                                }
+                            ),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = ElectricCyan,
+                                unfocusedBorderColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.45f),
+                                focusedContainerColor = MaterialTheme.colorScheme.surfaceVariant,
+                                unfocusedContainerColor = MaterialTheme.colorScheme.surfaceVariant
+                            ),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("highlight_realtime_input")
+                        )
+
+                        IconButton(
+                            onClick = {
                                 if (draftInput.isNotBlank()) {
                                     onSubmitDraft(draftInput)
                                 }
-                            }
-                        ),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = ElectricCyan,
-                            unfocusedBorderColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.45f),
-                            focusedContainerColor = MaterialTheme.colorScheme.surfaceVariant,
-                            unfocusedContainerColor = MaterialTheme.colorScheme.surfaceVariant
-                        ),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("highlight_realtime_input")
-                    )
-
-                    IconButton(
-                        onClick = {
-                            if (draftInput.isNotBlank()) {
-                                onSubmitDraft(draftInput)
-                            }
-                        },
-                        enabled = draftInput.isNotBlank(),
-                        modifier = Modifier
-                            .size(48.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(
-                                if (draftInput.isNotBlank()) ElectricCyan
-                                else MaterialTheme.colorScheme.surfaceVariant
+                            },
+                            enabled = draftInput.isNotBlank(),
+                            modifier = Modifier
+                                .size(48.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(
+                                    if (draftInput.isNotBlank()) ElectricCyan
+                                    else MaterialTheme.colorScheme.surfaceVariant
+                                )
+                                .testTag("highlight_analyze_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.Send,
+                                contentDescription = stringResource(R.string.cd_highlight_analyze_button),
+                                tint = if (draftInput.isNotBlank()) Slate950 else MaterialTheme.colorScheme.onSurfaceVariant
                             )
-                            .testTag("highlight_analyze_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.Send,
-                            contentDescription = stringResource(R.string.cd_highlight_analyze_button),
-                            tint = if (draftInput.isNotBlank()) Slate950 else MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                        }
                     }
                 }
             }
@@ -1196,4 +1579,20 @@ private fun markerColor(category: MarkerCategory): Color = when (category) {
     MarkerCategory.HESITATION_MARKER -> ElectricCyan
     MarkerCategory.QUESTION_TOKEN -> NeonViolet
     MarkerCategory.CLARIFICATION_NEEDED -> RoseError
+}
+
+private tailrec fun findHighlightHostActivity(context: Context): Activity? = when (context) {
+    is Activity -> context
+    is ContextWrapper -> findHighlightHostActivity(context.baseContext)
+    else -> null
+}
+
+private fun openHighlightAppSettings(context: Context) {
+    val intent = Intent(
+        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+        Uri.fromParts("package", context.packageName, null)
+    ).apply {
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    context.startActivity(intent)
 }
