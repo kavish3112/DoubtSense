@@ -68,6 +68,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.ai.LearningAnalyticsEngine
+import com.example.data.local.DoubtDatabase
 import com.example.data.repository.CategorySummary
 import com.example.data.repository.DailyInsightCalculator
 import com.example.data.repository.DoubtRepository
@@ -76,6 +78,7 @@ import com.example.ui.components.CategoryFrequencyBarChart
 import com.example.ui.components.DailyInsightCard
 import com.example.ui.components.DoubtFrequency30DayChart
 import com.example.ui.components.DoubtIntensityTrendChart
+import com.example.ui.components.LearningProgressSection
 import com.example.ui.components.WeeklyResolvedDoubtsChart
 import com.example.ui.theme.AmberWarning
 import com.example.ui.theme.ElectricCyan
@@ -95,6 +98,19 @@ fun CategoryDashboardScreen(
     val repository = remember { ListeningStateManager.getRepository(context) }
     val allSessions by repository.allSessions.collectAsState(initial = emptyList())
     val allDoubts by repository.allDoubts.collectAsState(initial = emptyList())
+    val db = remember(context) { DoubtDatabase.getInstance(context) }
+    val allMasteries by remember(db) { db.learningProfileDao().observeAllMastery() }
+        .collectAsState(initial = emptyList())
+    val allAssessments by remember(db) { db.assessmentDao().observeRecentResults(100) }
+        .collectAsState(initial = emptyList())
+
+    val learningProgress = remember(allMasteries, allAssessments, allDoubts) {
+        LearningAnalyticsEngine.computeProgressSnapshot(
+            masteries = allMasteries,
+            assessments = allAssessments,
+            doubts = allDoubts
+        )
+    }
 
     var isGridLayout by remember { mutableStateOf(true) }
 
@@ -292,6 +308,21 @@ fun CategoryDashboardScreen(
                 DoubtFrequency30DayChart(
                     doubts = allDoubts,
                     sessions = allSessions
+                )
+            }
+
+            // Personal Learning Progress & Repeated Doubt Revision Insights
+            item {
+                LearningProgressSection(
+                    snapshot = learningProgress,
+                    onPracticeConcept = { mastery ->
+                        ListeningStateManager.onUtteranceFinalized(
+                            utterance = "Let's review ${mastery.conceptTitle} and check my understanding.",
+                            context = context,
+                            isExplicitQuery = true
+                        )
+                        onNavigateToLiveSense()
+                    }
                 )
             }
 

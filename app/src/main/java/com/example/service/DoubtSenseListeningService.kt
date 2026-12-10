@@ -1,7 +1,9 @@
 package com.example.service
 
+import android.Manifest
 import android.app.Service
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.Bundle
@@ -14,16 +16,19 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.util.Log
 import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
 import com.example.ai.AnswerEngine
 import com.example.ai.OfflineKnowledgeBase
 import com.example.audio.LiveVoiceCaptureManager
 import com.example.audio.VoiceCaptureListener
 import com.example.data.local.OfflineResponseCache
+import com.example.util.ActiveListeningSessionMode
 import com.example.util.AppPreferencesManager
 import com.example.util.BatteryMonitor
 import com.example.util.NotificationHelper
 import com.example.util.VoiceCommandProcessor
 import com.example.util.VoiceTargetSection
+import com.example.util.WakeWordDetector
 import com.example.util.TtsManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -39,6 +44,10 @@ class DoubtSenseListeningService : Service(), RecognitionListener {
     private var isPaused = false
     private var isServiceRunning = false
     private var isWakeStandbyOnly = false
+    private var awaitingWakeFollowUp = false
+    private var wakeFollowUpRetryCount = 0
+    private var consecutiveRecognizerErrors = 0
+    private var preferAudioRecordFallbackForLockScreen = false
     private var activeTargetSection: VoiceTargetSection = VoiceTargetSection.LIVE_SENSE
     private var cpuWakeLock: PowerManager.WakeLock? = null
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -54,9 +63,17 @@ class DoubtSenseListeningService : Service(), RecognitionListener {
     override fun onCreate() {
         super.onCreate()
         AppPreferencesManager.ensureInitialized(this)
+        ListeningStateManager.initRepository(this)
         NotificationHelper.createNotificationChannels(this)
         TtsManager.init(this)
         initializeRecognizer()
+        ListeningStateManager.registerServiceMicHandoffHook {
+            cancelPendingRestart()
+            awaitingWakeFollowUp = false
+            isPaused = true
+            releaseMicCpuWakeLock()
+            stopListeningInternal()
+        }
     }
 
     private fun initializeRecognizer() {
@@ -104,7 +121,20 @@ class DoubtSenseListeningService : Service(), RecognitionListener {
         }
     }
 
-    private fun startMicForeground(targetSection: VoiceTargetSection, standbyOnly: Boolean) {
+    private fun hasRecordAudioPermission(): Boolean {
+        return ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun startMicForeground(targetSection: VoiceTargetSection, standbyOnly: Boolean): Boolean {
+        if (!hasRecordAudioPermission()) {
+            Log.w(TAG, "Cannot start microphone foreground service without RECORD_AUDIO permission")
+            ListeningStateManager.setStatusMessage("Microphone permission is required to listen.")
+            stopSelf()
+            return false
+        }
         val policy = ListeningStateManager.refreshWakePowerPolicy(this)
         val notification = NotificationHelper.buildListeningNotification(
             context = this,
@@ -114,114 +144,230 @@ class DoubtSenseListeningService : Service(), RecognitionListener {
             targetSection = targetSection,
             isPowerSaverIdleThrottled = policy.isPowerSaverThrottled
         )
-        val fgType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        val fgType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
         } else {
             0
         }
-        ServiceCompat.startForeground(
-            this,
-            NotificationHelper.NOTIFICATION_LISTENING_ID,
-            notification,
-            fgType
-        )
+        return try {
+            ServiceCompat.startForeground(
+                this,
+                NotificationHelper.NOTIFICATION_LISTENING_ID,
+                notification,
+                fgType
+            )
+            true
+        } catch (se: SecurityException) {
+            Log.e(TAG, "Microphone foreground service blocked by OS security policy", se)
+            ListeningStateManager.setStatusMessage("Microphone capture blocked while app is restricted in background.")
+            stopSelf()
+            false
+        }
     }
 
-    private fun refreshListeningNotification(paused: Boolean = isPaused) {
+    private fun refreshListeningNotification(
+        paused: Boolean = isPaused,
+        transcriptSnippet: String? = null
+    ) {
         val policy = ListeningStateManager.refreshWakePowerPolicy(this)
         val notification = NotificationHelper.buildListeningNotification(
             context = this,
             isPaused = paused,
+            transcriptSnippet = transcriptSnippet,
             wakeNickname = activeWakeNicknameOrNull(),
             isWakeStandbyOnly = isWakeStandbyOnly,
             targetSection = activeTargetSection,
-            isPowerSaverIdleThrottled = policy.isPowerSaverThrottled
+            isPowerSaverIdleThrottled = policy.isPowerSaverThrottled,
+            awaitingWakeFollowUp = awaitingWakeFollowUp
         )
         val manager = getSystemService(NOTIFICATION_SERVICE) as android.app.NotificationManager
         manager.notify(NotificationHelper.NOTIFICATION_LISTENING_ID, notification)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val action = intent?.action ?: ACTION_START
+        AppPreferencesManager.ensureInitialized(this)
+        ListeningStateManager.initRepository(this)
         cancelPendingRestart()
+
+        val action = intent?.action
+        if (action == null) {
+            // Sticky restart after OS process kill when the app UI isn't open
+            val savedMode = AppPreferencesManager.activeListeningSessionMode.value
+            if (hasRecordAudioPermission()) {
+                when {
+                    savedMode == ActiveListeningSessionMode.LIVE_SENSE -> {
+                        activeTargetSection = VoiceTargetSection.LIVE_SENSE
+                        isWakeStandbyOnly = false
+                        awaitingWakeFollowUp = false
+                        wakeFollowUpRetryCount = 0
+                        preferAudioRecordFallbackForLockScreen = false
+                        if (!startMicForeground(activeTargetSection, standbyOnly = false)) {
+                            return START_NOT_STICKY
+                        }
+                        isServiceRunning = true
+                        isPaused = false
+                        acquireMicCpuWakeLock()
+                        ListeningStateManager.onLiveSenseStickyRestored(applicationContext)
+                        startListeningInternal()
+                        return START_STICKY
+                    }
+                    savedMode == ActiveListeningSessionMode.ANSWERS -> {
+                        activeTargetSection = VoiceTargetSection.ANSWERS
+                        isWakeStandbyOnly = false
+                        awaitingWakeFollowUp = false
+                        wakeFollowUpRetryCount = 0
+                        preferAudioRecordFallbackForLockScreen = false
+                        if (!startMicForeground(activeTargetSection, standbyOnly = false)) {
+                            return START_NOT_STICKY
+                        }
+                        isServiceRunning = true
+                        isPaused = false
+                        acquireMicCpuWakeLock()
+                        ListeningStateManager.onAnswerListeningServiceStarted()
+                        startListeningInternal()
+                        return START_STICKY
+                    }
+                    savedMode == ActiveListeningSessionMode.WAKE_STANDBY || AppPreferencesManager.wakeWordEnabled.value -> {
+                        activeTargetSection = AppPreferencesManager.preferredVoiceSection.value
+                        isWakeStandbyOnly = true
+                        awaitingWakeFollowUp = false
+                        wakeFollowUpRetryCount = 0
+                        preferAudioRecordFallbackForLockScreen = false
+                        if (!startMicForeground(activeTargetSection, standbyOnly = true)) {
+                            return START_NOT_STICKY
+                        }
+                        isServiceRunning = true
+                        isPaused = false
+                        acquireMicCpuWakeLock()
+                        ListeningStateManager.onWakeStandbyStickyRestored(applicationContext)
+                        startListeningInternal()
+                        return START_STICKY
+                    }
+                }
+            }
+            AppPreferencesManager.setActiveListeningSessionMode(this, ActiveListeningSessionMode.NONE)
+            stopSelf()
+            return START_NOT_STICKY
+        }
 
         when (action) {
             ACTION_START -> {
+                activeTargetSection = VoiceTargetSection.LIVE_SENSE
+                isWakeStandbyOnly = false
+                awaitingWakeFollowUp = false
+                wakeFollowUpRetryCount = 0
+                preferAudioRecordFallbackForLockScreen = false
+                AppPreferencesManager.setActiveListeningSessionMode(this, ActiveListeningSessionMode.LIVE_SENSE)
+                if (!startMicForeground(activeTargetSection, standbyOnly = false)) {
+                    AppPreferencesManager.setActiveListeningSessionMode(this, ActiveListeningSessionMode.NONE)
+                    return START_NOT_STICKY
+                }
                 isServiceRunning = true
                 isPaused = false
-                isWakeStandbyOnly = false
-                activeTargetSection = VoiceTargetSection.LIVE_SENSE
                 acquireMicCpuWakeLock()
-                startMicForeground(activeTargetSection, standbyOnly = false)
                 ListeningStateManager.updateListeningState(ListeningState.LISTENING)
+                ListeningStateManager.setStatusMessage("Live Sense active — works even when minimized or locked.")
+                refreshListeningNotification(paused = false)
                 startListeningInternal()
             }
             ACTION_START_ANSWER_LISTENING -> {
+                activeTargetSection = VoiceTargetSection.ANSWERS
+                isWakeStandbyOnly = false
+                awaitingWakeFollowUp = false
+                wakeFollowUpRetryCount = 0
+                preferAudioRecordFallbackForLockScreen = false
+                AppPreferencesManager.setActiveListeningSessionMode(this, ActiveListeningSessionMode.ANSWERS)
+                if (!startMicForeground(activeTargetSection, standbyOnly = false)) {
+                    AppPreferencesManager.setActiveListeningSessionMode(this, ActiveListeningSessionMode.NONE)
+                    return START_NOT_STICKY
+                }
                 isServiceRunning = true
                 isPaused = false
-                isWakeStandbyOnly = false
-                activeTargetSection = VoiceTargetSection.ANSWERS
                 acquireMicCpuWakeLock()
-                startMicForeground(activeTargetSection, standbyOnly = false)
                 ListeningStateManager.onAnswerListeningServiceStarted()
+                refreshListeningNotification(paused = false)
                 startListeningInternal()
             }
             ACTION_START_WAKE_STANDBY -> {
+                activeTargetSection = AppPreferencesManager.preferredVoiceSection.value
+                isWakeStandbyOnly = true
+                awaitingWakeFollowUp = false
+                wakeFollowUpRetryCount = 0
+                preferAudioRecordFallbackForLockScreen = false
+                AppPreferencesManager.setActiveListeningSessionMode(this, ActiveListeningSessionMode.WAKE_STANDBY)
+                if (!startMicForeground(activeTargetSection, standbyOnly = true)) {
+                    AppPreferencesManager.setActiveListeningSessionMode(this, ActiveListeningSessionMode.NONE)
+                    return START_NOT_STICKY
+                }
                 isServiceRunning = true
                 isPaused = false
-                isWakeStandbyOnly = true
-                activeTargetSection = AppPreferencesManager.preferredVoiceSection.value
                 acquireMicCpuWakeLock()
-                startMicForeground(activeTargetSection, standbyOnly = true)
+                ListeningStateManager.setWakeStandbyActiveFromService(true)
+                refreshListeningNotification(paused = false)
+                startListeningInternal()
+            }
+            ACTION_START_WAKE_FOLLOWUP -> {
+                val sectionRaw = intent.getStringExtra(EXTRA_TARGET_SECTION)
+                activeTargetSection = sectionRaw?.let {
+                    runCatching { VoiceTargetSection.valueOf(it) }.getOrNull()
+                } ?: AppPreferencesManager.preferredVoiceSection.value
+                isWakeStandbyOnly = false
+                awaitingWakeFollowUp = true
+                wakeFollowUpRetryCount = 0
+                if (!startMicForeground(activeTargetSection, standbyOnly = false)) {
+                    return START_NOT_STICKY
+                }
+                isServiceRunning = true
+                isPaused = false
+                acquireMicCpuWakeLock()
+                ListeningStateManager.setWakeStandbyActiveFromService(true)
+                ListeningStateManager.setStatusMessage(
+                    getString(com.example.R.string.wake_listening_followup_prompt)
+                )
+                refreshListeningNotification(paused = false)
                 startListeningInternal()
             }
             ACTION_STOP_WAKE_STANDBY -> {
-                if (isWakeStandbyOnly) {
+                if (isWakeStandbyOnly || awaitingWakeFollowUp) {
+                    awaitingWakeFollowUp = false
+                    AppPreferencesManager.setActiveListeningSessionMode(this, ActiveListeningSessionMode.NONE)
                     stopSelf()
+                    return START_NOT_STICKY
                 }
             }
             ACTION_STOP_ANSWER_LISTENING -> {
                 if (!isWakeStandbyOnly && activeTargetSection == VoiceTargetSection.ANSWERS) {
+                    awaitingWakeFollowUp = false
+                    AppPreferencesManager.setActiveListeningSessionMode(this, ActiveListeningSessionMode.NONE)
                     stopSelf()
+                    return START_NOT_STICKY
                 }
             }
             NotificationHelper.ACTION_PAUSE -> {
                 isPaused = true
+                awaitingWakeFollowUp = false
                 releaseMicCpuWakeLock()
                 stopListeningInternal()
-                val notification = NotificationHelper.buildListeningNotification(
-                    context = this,
-                    isPaused = true,
-                    wakeNickname = activeWakeNicknameOrNull(),
-                    isWakeStandbyOnly = isWakeStandbyOnly,
-                    targetSection = activeTargetSection
-                )
-                val manager = getSystemService(NOTIFICATION_SERVICE) as android.app.NotificationManager
-                manager.notify(NotificationHelper.NOTIFICATION_LISTENING_ID, notification)
+                refreshListeningNotification(paused = true)
                 if (isWakeStandbyOnly || activeTargetSection == VoiceTargetSection.ANSWERS) {
                     ListeningStateManager.onWakePausedByService(applicationContext)
                 } else {
                     ListeningStateManager.updateListeningState(ListeningState.PAUSED)
+                    ListeningStateManager.setStatusMessage("Live listening paused from notification.")
                 }
             }
             NotificationHelper.ACTION_RESUME -> {
                 isPaused = false
+                preferAudioRecordFallbackForLockScreen = false
                 acquireMicCpuWakeLock()
-                val notification = NotificationHelper.buildListeningNotification(
-                    context = this,
-                    isPaused = false,
-                    wakeNickname = activeWakeNicknameOrNull(),
-                    isWakeStandbyOnly = isWakeStandbyOnly,
-                    targetSection = activeTargetSection
-                )
-                val manager = getSystemService(NOTIFICATION_SERVICE) as android.app.NotificationManager
-                manager.notify(NotificationHelper.NOTIFICATION_LISTENING_ID, notification)
+                refreshListeningNotification(paused = false)
                 if (isWakeStandbyOnly) {
                     ListeningStateManager.onWakeResumedByService(applicationContext)
                 } else if (activeTargetSection == VoiceTargetSection.ANSWERS) {
                     ListeningStateManager.onWakeResumedByService(applicationContext, VoiceTargetSection.ANSWERS)
                 } else {
                     ListeningStateManager.updateListeningState(ListeningState.LISTENING)
+                    ListeningStateManager.setStatusMessage("Live Sense resumed from notification.")
                 }
                 startListeningInternal()
             }
@@ -233,16 +379,38 @@ class DoubtSenseListeningService : Service(), RecognitionListener {
             ACTION_RESUME_SILENT -> {
                 if (isServiceRunning) {
                     isPaused = false
+                    preferAudioRecordFallbackForLockScreen = false
                     acquireMicCpuWakeLock()
+                    refreshListeningNotification(paused = false)
                     startListeningInternal()
                 }
             }
             NotificationHelper.ACTION_STOP -> {
+                awaitingWakeFollowUp = false
+                ListeningStateManager.onNotificationStoppedByService(applicationContext)
                 stopSelf()
+                return START_NOT_STICKY
             }
         }
 
-        return START_STICKY
+        return if (isServiceRunning) START_STICKY else START_NOT_STICKY
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        ListeningStateManager.setUiInForeground(false)
+        if (isServiceRunning && !isPaused && hasRecordAudioPermission()) {
+            if (activeTargetSection == VoiceTargetSection.LIVE_SENSE && !isWakeStandbyOnly) {
+                startMicForeground(VoiceTargetSection.LIVE_SENSE, standbyOnly = false)
+                scheduleNextListenCycle()
+            } else if (isWakeStandbyOnly || AppPreferencesManager.wakeWordEnabled.value || activeTargetSection == VoiceTargetSection.ANSWERS) {
+                isWakeStandbyOnly = (AppPreferencesManager.wakeWordEnabled.value && activeTargetSection != VoiceTargetSection.ANSWERS) || isWakeStandbyOnly
+                awaitingWakeFollowUp = false
+                startMicForeground(activeTargetSection, standbyOnly = isWakeStandbyOnly)
+                ListeningStateManager.onTaskRemovedKeepStandby(applicationContext)
+                scheduleNextListenCycle()
+            }
+        }
+        super.onTaskRemoved(rootIntent)
     }
 
     private fun startListeningInternal() {
@@ -252,7 +420,11 @@ class DoubtSenseListeningService : Service(), RecognitionListener {
             releaseMicCpuWakeLock()
             ListeningStateManager.updateListeningState(ListeningState.PAUSED)
             ListeningStateManager.setStatusMessage("Background listening paused (Battery Saver)")
+            refreshListeningNotification(paused = true)
             return
+        }
+        if (preferAudioRecordFallbackForLockScreen && !ListeningStateManager.isDeviceLocked(this)) {
+            preferAudioRecordFallbackForLockScreen = false
         }
         val policy = ListeningStateManager.refreshWakePowerPolicy(this)
         if (!policy.holdContinuousWakeLock) {
@@ -261,9 +433,21 @@ class DoubtSenseListeningService : Service(), RecognitionListener {
             acquireMicCpuWakeLock()
         }
 
+        val silenceLengthMs = if (awaitingWakeFollowUp) {
+            maxOf(policy.minSilenceCompleteMs, 2200L)
+        } else {
+            policy.minSilenceCompleteMs
+        }
+        val minInputMs = if (awaitingWakeFollowUp) {
+            maxOf(policy.minInputLengthMs, 800L)
+        } else {
+            policy.minInputLengthMs
+        }
+
         mainHandler.post {
             try {
-                if (SpeechRecognizer.isRecognitionAvailable(this)) {
+                val useDirectFallbackNow = preferAudioRecordFallbackForLockScreen && !OfflineResponseCache.isOfflineActive(this)
+                if (!useDirectFallbackNow && SpeechRecognizer.isRecognitionAvailable(this)) {
                     if (speechRecognizer == null) {
                         initializeRecognizer()
                     }
@@ -272,11 +456,14 @@ class DoubtSenseListeningService : Service(), RecognitionListener {
                         putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                         putExtra(RecognizerIntent.EXTRA_LANGUAGE, sttTag)
                         putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, sttTag)
-                        putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, policy.scanPartialResults || !isWakeStandbyOnly)
+                        putExtra(
+                            RecognizerIntent.EXTRA_PARTIAL_RESULTS,
+                            policy.scanPartialResults || !isWakeStandbyOnly || awaitingWakeFollowUp
+                        )
                         putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, if (policy.isPowerSaverThrottled) 2 else 3)
-                        putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, policy.minSilenceCompleteMs)
-                        putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, policy.minSilenceCompleteMs)
-                        putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, policy.minInputLengthMs)
+                        putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, silenceLengthMs)
+                        putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, silenceLengthMs)
+                        putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, minInputMs)
                     }
                     speechRecognizer?.startListening(intent)
                 } else {
@@ -328,21 +515,11 @@ class DoubtSenseListeningService : Service(), RecognitionListener {
 
                     override fun onFinalTranscriptReady(transcript: String) {
                         if (transcript.isNotBlank()) {
-                            val woke = ListeningStateManager.checkAndHandleWakeUtterance(transcript, applicationContext, isPartial = false)
-                            if (!woke && !isWakeStandbyOnly) {
-                                if (activeTargetSection == VoiceTargetSection.ANSWERS) {
-                                    ListeningStateManager.onAnswerSectionUtteranceFinalized(transcript, applicationContext)
-                                } else {
-                                    val hasDoubtSignal = OfflineKnowledgeBase.isLikelyDoubtOrQuestion(transcript)
-                                    ListeningStateManager.onUtteranceFinalized(
-                                        transcript,
-                                        applicationContext,
-                                        isExplicitQuery = hasDoubtSignal
-                                    )
-                                }
-                            }
+                            handleCapturedTranscript(transcript)
                         }
-                        scheduleNextListenCycle()
+                        if (!isPaused) {
+                            scheduleNextListenCycle()
+                        }
                     }
 
                     override fun onWavAudioReady(wavBytes: ByteArray) {
@@ -354,29 +531,15 @@ class DoubtSenseListeningService : Service(), RecognitionListener {
                                 val transcript = answerEngine.transcribeAudio(wavBytes)
                                 if (transcript.isNotBlank()) {
                                     mainHandler.post {
-                                        val woke = ListeningStateManager.checkAndHandleWakeUtterance(
-                                            transcript,
-                                            applicationContext,
-                                            isPartial = false
-                                        )
-                                        if (!woke && !isWakeStandbyOnly) {
-                                            if (activeTargetSection == VoiceTargetSection.ANSWERS) {
-                                                ListeningStateManager.onAnswerSectionUtteranceFinalized(transcript, applicationContext)
-                                            } else {
-                                                val hasDoubtSignal = OfflineKnowledgeBase.isLikelyDoubtOrQuestion(transcript)
-                                                ListeningStateManager.onUtteranceFinalized(
-                                                    transcript,
-                                                    applicationContext,
-                                                    isExplicitQuery = hasDoubtSignal
-                                                )
-                                            }
-                                        }
+                                        handleCapturedTranscript(transcript)
                                     }
                                 }
                             } catch (e: Exception) {
                                 Log.w(TAG, "AudioRecord transcription failed: ${e.message}")
                             } finally {
-                                scheduleNextListenCycle()
+                                if (!isPaused) {
+                                    scheduleNextListenCycle()
+                                }
                             }
                         }
                     }
@@ -385,7 +548,9 @@ class DoubtSenseListeningService : Service(), RecognitionListener {
                         if (!isWakeStandbyOnly) {
                             ListeningStateManager.setStatusMessage(message)
                         }
-                        scheduleNextListenCycle()
+                        if (!isPaused) {
+                            scheduleNextListenCycle()
+                        }
                     }
                 }
             )
@@ -409,18 +574,125 @@ class DoubtSenseListeningService : Service(), RecognitionListener {
 
     private fun stopListeningInternal() {
         cancelPendingRestart()
-        try {
-            speechRecognizer?.stopListening()
-            speechRecognizer?.cancel()
-            fallbackCaptureManager?.cancelCapture()
-        } catch (e: Exception) {
-            Log.e(TAG, "Error stopping speech listener", e)
+        val releaseBlock = {
+            try {
+                speechRecognizer?.stopListening()
+                speechRecognizer?.cancel()
+                speechRecognizer?.destroy()
+            } catch (e: Exception) {
+                Log.e(TAG, "Error stopping speech listener", e)
+            } finally {
+                speechRecognizer = null
+            }
+            try {
+                fallbackCaptureManager?.cancelCapture()
+            } catch (e: Exception) {
+                Log.e(TAG, "Error stopping fallback audio capture", e)
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            releaseBlock()
+        } else {
+            mainHandler.post { releaseBlock() }
+        }
+    }
+
+    private fun handleCapturedTranscript(transcript: String) {
+        if (awaitingWakeFollowUp) {
+            val handled = ListeningStateManager.handleWakeFollowUpUtterance(
+                utterance = transcript,
+                context = applicationContext,
+                section = activeTargetSection
+            )
+            if (handled || wakeFollowUpRetryCount >= 1) {
+                awaitingWakeFollowUp = false
+                wakeFollowUpRetryCount = 0
+                if (AppPreferencesManager.wakeWordEnabled.value) {
+                    isWakeStandbyOnly = true
+                }
+                refreshListeningNotification(paused = isPaused)
+            } else {
+                wakeFollowUpRetryCount++
+            }
+            return
+        }
+
+        val woke = ListeningStateManager.checkAndHandleWakeUtterance(transcript, applicationContext, isPartial = false)
+        if (!woke && !isWakeStandbyOnly) {
+            processActiveTranscript(transcript)
+        }
+    }
+
+    private fun processActiveTranscript(rawText: String) {
+        val trimmed = rawText.trim()
+        if (trimmed.isBlank()) return
+        val nickMatch = AppPreferencesManager.detectConfiguredWake(trimmed)
+        val effective = if (nickMatch.matched) {
+            WakeWordDetector.stripBareWakeFiller(nickMatch.inlineCommand)
+        } else {
+            trimmed
+        }
+        if (nickMatch.matched && effective.isBlank()) {
+            ListeningStateManager.triggerWakeByNickname(applicationContext, trimmed)
+            return
+        }
+        if (effective.isBlank()) return
+
+        if (activeTargetSection == VoiceTargetSection.ANSWERS) {
+            ListeningStateManager.updateAnswerLiveTranscript("")
+            ListeningStateManager.onAnswerSectionUtteranceFinalized(effective, applicationContext)
+        } else {
+            val directive = VoiceCommandProcessor.parseSectionQueryDirective(effective)
+            if (directive != null) {
+                if (directive.section == VoiceTargetSection.ANSWERS) {
+                    ListeningStateManager.switchActiveVoiceSection(
+                        applicationContext,
+                        VoiceTargetSection.ANSWERS,
+                        startMicNow = true
+                    )
+                    ListeningStateManager.onAnswerSectionUtteranceFinalized(
+                        utterance = directive.query,
+                        context = applicationContext,
+                        forceSpeakAloud = directive.speakAloudImmediately
+                    )
+                } else {
+                    ListeningStateManager.onUtteranceFinalized(
+                        utterance = directive.query,
+                        context = applicationContext,
+                        isExplicitQuery = true,
+                        forceSpeakAloud = directive.speakAloudImmediately
+                    )
+                }
+            } else {
+                val cmd = VoiceCommandProcessor.parseCommand(effective)
+                if (cmd != null) {
+                    ListeningStateManager.executeVoiceCommand(
+                        cmd,
+                        applicationContext,
+                        fromWakeWord = nickMatch.matched
+                    )
+                } else {
+                    val hasDoubtSignal = OfflineKnowledgeBase.isLikelyDoubtOrQuestion(
+                        segment = effective,
+                        surroundingContext = ListeningStateManager.conversationHistory.value,
+                        speechSensitivity = AppPreferencesManager.speechDetectionSensitivity.value
+                    )
+                    ListeningStateManager.onUtteranceFinalized(
+                        utterance = effective,
+                        context = applicationContext,
+                        isExplicitQuery = hasDoubtSignal
+                    )
+                }
+            }
         }
     }
 
     // RecognitionListener callbacks
     override fun onReadyForSpeech(params: Bundle?) {
-        if (!isPaused && isServiceRunning && !isWakeStandbyOnly && activeTargetSection == VoiceTargetSection.LIVE_SENSE) {
+        consecutiveRecognizerErrors = 0
+        if (!isPaused && isServiceRunning && !isWakeStandbyOnly && !awaitingWakeFollowUp &&
+            activeTargetSection == VoiceTargetSection.LIVE_SENSE
+        ) {
             ListeningStateManager.updateListeningState(ListeningState.LISTENING)
         }
     }
@@ -428,7 +700,7 @@ class DoubtSenseListeningService : Service(), RecognitionListener {
     override fun onBeginningOfSpeech() {}
 
     override fun onRmsChanged(rmsdB: Float) {
-        if (!isPaused && isServiceRunning && !isWakeStandbyOnly) {
+        if (!isPaused && isServiceRunning && (!isWakeStandbyOnly || awaitingWakeFollowUp)) {
             if (activeTargetSection == VoiceTargetSection.ANSWERS) {
                 ListeningStateManager.updateAnswerAudioRms(rmsdB)
             } else {
@@ -451,21 +723,46 @@ class DoubtSenseListeningService : Service(), RecognitionListener {
         ListeningStateManager.updateAudioRms(0f)
         when (error) {
             SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
+                AppPreferencesManager.setActiveListeningSessionMode(this, ActiveListeningSessionMode.NONE)
                 ListeningStateManager.setStatusMessage("Microphone permission required for real-time speech transcription.")
                 stopSelf()
                 return
+            }
+            SpeechRecognizer.ERROR_NO_MATCH,
+            SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
+                if (awaitingWakeFollowUp) {
+                    if (wakeFollowUpRetryCount < 1) {
+                        wakeFollowUpRetryCount++
+                    } else {
+                        awaitingWakeFollowUp = false
+                        wakeFollowUpRetryCount = 0
+                        if (AppPreferencesManager.wakeWordEnabled.value) {
+                            isWakeStandbyOnly = true
+                        }
+                        refreshListeningNotification(paused = isPaused)
+                    }
+                }
             }
             SpeechRecognizer.ERROR_AUDIO,
             SpeechRecognizer.ERROR_CLIENT,
             SpeechRecognizer.ERROR_SERVER,
             SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE -> {
+                consecutiveRecognizerErrors++
                 stopListeningInternal()
-                if (isWakeStandbyOnly || OfflineResponseCache.isOfflineActive(this)) {
+                val shouldUseAudioRecordFallback = (!isWakeStandbyOnly && !OfflineResponseCache.isOfflineActive(this)) ||
+                    (consecutiveRecognizerErrors >= 3 && !OfflineResponseCache.isOfflineActive(this))
+                if (!shouldUseAudioRecordFallback) {
                     runCatching { speechRecognizer?.destroy() }
                     speechRecognizer = null
                     scheduleNextListenCycle()
                 } else {
-                    ListeningStateManager.setStatusMessage("Switching to direct AudioRecord capture...")
+                    if (consecutiveRecognizerErrors >= 3 && ListeningStateManager.isDeviceLocked(this)) {
+                        preferAudioRecordFallbackForLockScreen = true
+                    }
+                    consecutiveRecognizerErrors = 0
+                    if (!isWakeStandbyOnly) {
+                        ListeningStateManager.setStatusMessage("Switching to direct AudioRecord capture...")
+                    }
                     if (isServiceRunning && !isPaused) {
                         val fallbackRunnable = Runnable {
                             pendingRestartRunnable = null
@@ -493,53 +790,66 @@ class DoubtSenseListeningService : Service(), RecognitionListener {
                 }
             }
         }
-        scheduleNextListenCycle()
+        if (!isPaused) {
+            scheduleNextListenCycle()
+        }
     }
 
     override fun onResults(results: Bundle?) {
+        consecutiveRecognizerErrors = 0
         val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
         val text = matches.firstOrNull()?.trim()
         if (matches.isNotEmpty()) {
             if (matches.any { it.isNotBlank() }) {
                 ListeningStateManager.recordSpeechActivity(applicationContext)
             }
+            if (awaitingWakeFollowUp && !text.isNullOrBlank()) {
+                val handled = ListeningStateManager.handleWakeFollowUpUtterance(
+                    utterance = text,
+                    context = applicationContext,
+                    section = activeTargetSection
+                )
+                if (handled || wakeFollowUpRetryCount >= 1) {
+                    awaitingWakeFollowUp = false
+                    wakeFollowUpRetryCount = 0
+                    if (AppPreferencesManager.wakeWordEnabled.value) {
+                        isWakeStandbyOnly = true
+                    }
+                } else {
+                    wakeFollowUpRetryCount++
+                }
+                refreshListeningNotification(paused = isPaused)
+                if (!isPaused) {
+                    scheduleNextListenCycle()
+                }
+                return
+            }
             val wokeByNickname = ListeningStateManager.checkAndHandleWakeUtteranceCandidates(
                 candidates = matches,
                 context = applicationContext,
                 isPartial = false
             )
-            if (!wokeByNickname && !isWakeStandbyOnly && !text.isNullOrBlank()) {
-                if (activeTargetSection == VoiceTargetSection.ANSWERS) {
-                    ListeningStateManager.updateAnswerLiveTranscript("")
-                    ListeningStateManager.onAnswerSectionUtteranceFinalized(text, applicationContext)
-                } else {
-                    val directive = VoiceCommandProcessor.parseSectionQueryDirective(text)
-                    if (directive != null && directive.section == VoiceTargetSection.ANSWERS) {
-                        ListeningStateManager.switchActiveVoiceSection(
-                            applicationContext,
-                            VoiceTargetSection.ANSWERS,
-                            startMicNow = true
-                        )
-                        ListeningStateManager.onAnswerSectionUtteranceFinalized(directive.query, applicationContext)
-                    } else {
-                        val cmd = VoiceCommandProcessor.parseCommand(text)
-                        if (cmd != null) {
-                            ListeningStateManager.executeVoiceCommand(cmd, applicationContext)
-                        } else {
-                            val hasDoubtSignal = OfflineKnowledgeBase.isLikelyDoubtOrQuestion(text)
-                            ListeningStateManager.onUtteranceFinalized(
-                                utterance = text,
-                                context = applicationContext,
-                                isExplicitQuery = hasDoubtSignal
-                            )
-                        }
-                    }
+            if (wokeByNickname) {
+                refreshListeningNotification(paused = isPaused)
+                if (!isPaused) {
+                    scheduleNextListenCycle()
                 }
+                return
+            }
+            if (!isWakeStandbyOnly && !text.isNullOrBlank()) {
+                processActiveTranscript(text)
             }
         }
 
-        refreshListeningNotification(paused = isPaused)
-        scheduleNextListenCycle()
+        val snippetForNotif = if (!isPaused && !isWakeStandbyOnly && !awaitingWakeFollowUp && !text.isNullOrBlank()) {
+            text.take(90)
+        } else {
+            null
+        }
+        refreshListeningNotification(paused = isPaused, transcriptSnippet = snippetForNotif)
+        if (!isPaused) {
+            scheduleNextListenCycle()
+        }
     }
 
     override fun onPartialResults(partialResults: Bundle?) {
@@ -559,7 +869,10 @@ class DoubtSenseListeningService : Service(), RecognitionListener {
             } else {
                 false
             }
-            if (!woke && !isWakeStandbyOnly && !partialText.isNullOrBlank()) {
+            if (woke) {
+                return
+            }
+            if (!isWakeStandbyOnly && !partialText.isNullOrBlank()) {
                 if (activeTargetSection == VoiceTargetSection.ANSWERS) {
                     ListeningStateManager.updateAnswerLiveTranscript(partialText)
                 } else {
@@ -575,6 +888,7 @@ class DoubtSenseListeningService : Service(), RecognitionListener {
         isServiceRunning = false
         isPaused = false
         isWakeStandbyOnly = false
+        ListeningStateManager.registerServiceMicHandoffHook(null)
         cancelPendingRestart()
         releaseMicCpuWakeLock()
         stopListeningInternal()
@@ -596,9 +910,11 @@ class DoubtSenseListeningService : Service(), RecognitionListener {
         const val ACTION_START_ANSWER_LISTENING = "com.example.doubtsense.ACTION_START_ANSWER_LISTENING"
         const val ACTION_STOP_ANSWER_LISTENING = "com.example.doubtsense.ACTION_STOP_ANSWER_LISTENING"
         const val ACTION_START_WAKE_STANDBY = "com.example.doubtsense.ACTION_START_WAKE_STANDBY"
+        const val ACTION_START_WAKE_FOLLOWUP = "com.example.doubtsense.ACTION_START_WAKE_FOLLOWUP"
         const val ACTION_STOP_WAKE_STANDBY = "com.example.doubtsense.ACTION_STOP_WAKE_STANDBY"
         const val ACTION_PAUSE_SILENT = "com.example.doubtsense.ACTION_PAUSE_SILENT"
         const val ACTION_RESUME_SILENT = "com.example.doubtsense.ACTION_RESUME_SILENT"
+        const val EXTRA_TARGET_SECTION = "extra_target_section"
         private const val TAG = "DoubtSenseService"
     }
 }

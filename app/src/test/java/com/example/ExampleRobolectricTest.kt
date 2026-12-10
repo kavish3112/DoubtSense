@@ -47,6 +47,7 @@ import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows
 import org.robolectric.annotation.Config
@@ -1396,7 +1397,7 @@ class ExampleRobolectricTest {
 
     var hostActivity: android.app.Activity? = null
     composeTestRule.setContent {
-      hostActivity = androidx.compose.ui.platform.LocalContext.current as? android.app.Activity
+      hostActivity = androidx.activity.compose.LocalActivity.current
       MyApplicationTheme {
         SettingsScreen()
       }
@@ -2864,7 +2865,7 @@ class ExampleRobolectricTest {
       com.example.data.local.DoubtDatabase::class.java,
       dbName
     )
-      .addMigrations(com.example.data.local.DoubtDatabase.MIGRATION_5_6)
+      .addMigrations(*com.example.data.local.DoubtDatabase.ALL_MIGRATIONS)
       .allowMainThreadQueries()
       .build()
 
@@ -3403,6 +3404,7 @@ class ExampleRobolectricTest {
     com.example.util.AppPreferencesManager.init(app)
     ListeningStateManager.clearTranscript()
     ListeningStateManager.dismissWakeActivationBanner()
+    ListeningStateManager.resetWakeCooldownForTesting()
     ListeningStateManager.setAutoReadAloud(false)
 
     // 1. Configure custom nickname in SettingsScreen
@@ -4885,7 +4887,1760 @@ class ExampleRobolectricTest {
       ListeningStateManager.clearTranscript()
     }
   }
+
+  @Test
+  @Config(sdk = [34], qualifiers = "w411dp-h915dp")
+  fun `lockedScreen technical doubt sends prompt notification asking to display or read aloud and executes both actions`(): Unit = kotlinx.coroutines.runBlocking {
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    app.getSharedPreferences("doubtsense_prefs", Context.MODE_PRIVATE).edit().clear().apply()
+    com.example.util.AppPreferencesManager.init(app)
+    com.example.util.AppPreferencesManager.setNotifySummaries(app, true)
+    com.example.util.AppPreferencesManager.setLockScreenAccessEnabled(app, true)
+    ListeningStateManager.initRepository(app)
+    val repo = ListeningStateManager.getRepository(app)
+    repo.clearAll()
+    ListeningStateManager.clearTranscript()
+    ListeningStateManager.setAutoReadAloud(true)
+    com.example.util.TtsManager.stop()
+
+    // Simulate screen off / device locked
+    val keyguardManager = app.getSystemService(Context.KEYGUARD_SERVICE) as android.app.KeyguardManager
+    Shadows.shadowOf(keyguardManager).setKeyguardLocked(true)
+    val powerManager = app.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
+    Shadows.shadowOf(powerManager).setIsInteractive(false)
+
+    val notificationManager = app.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    val shadowNm = Shadows.shadowOf(notificationManager)
+    notificationManager.cancelAll()
+
+    try {
+      // Passive ambient capture of a technical physics doubt while screen is off/locked
+      ListeningStateManager.onUtteranceFinalized(
+        utterance = "Why does warm air rise?",
+        context = app,
+        isExplicitQuery = false
+      )
+
+      composeTestRule.waitUntil(timeoutMillis = 10_000L) {
+        Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+        ListeningStateManager.latestDetectedDoubt.value != null && !ListeningStateManager.isAnalyzing.value
+      }
+
+      val doubt = ListeningStateManager.latestDetectedDoubt.value!!
+      val notifId = NotificationHelper.doubtNotificationId(doubt.id)
+      val postedNotification = shadowNm.getNotification(notifId)
+      assertNotNull("Expected locked-screen prompt notification to be posted", postedNotification)
+      assertEquals(android.app.Notification.VISIBILITY_PUBLIC, postedNotification!!.visibility)
+
+      val extras = postedNotification.extras
+      val title = extras.getCharSequence(android.app.Notification.EXTRA_TITLE)?.toString().orEmpty()
+      val bigText = extras.getCharSequence(android.app.Notification.EXTRA_BIG_TEXT)?.toString().orEmpty()
+      assertTrue("Title should announce doubt sensed: $title", title.contains("Doubt Sensed", ignoreCase = true))
+      assertTrue(
+        "Notification should ask whether to display answer when locked or read aloud: $bigText",
+        bigText.contains("locked", ignoreCase = true) && bigText.contains("read the answer aloud", ignoreCase = true)
+      )
+
+      // Should NOT auto-speak unsolicited while locked before user chooses
+      assertFalse("Must ask user before speaking aloud when locked", com.example.util.TtsManager.isSpeaking.value)
+
+      val actions = postedNotification.actions
+      assertNotNull(actions)
+      assertEquals(2, actions.size)
+      assertEquals("Display Answer", actions[0].title.toString())
+      assertEquals("Read Aloud", actions[1].title.toString())
+
+      // Action 0 ("Display Answer") PendingIntent targets MainActivity with EXTRA_DISPLAY_LOCKED_ANSWER
+      val displayShadowPi = Shadows.shadowOf(actions[0].actionIntent)
+      val displayIntent = displayShadowPi.savedIntent
+      assertEquals(com.example.MainActivity::class.java.name, displayIntent.component?.className)
+      assertTrue(displayIntent.getBooleanExtra(com.example.MainActivity.EXTRA_DISPLAY_LOCKED_ANSWER, false))
+      assertTrue(displayIntent.getBooleanExtra(com.example.MainActivity.EXTRA_WAKE_FROM_LOCKED, false))
+      assertEquals(doubt.id, displayIntent.getLongExtra(NotificationHelper.EXTRA_DOUBT_ID, -1L))
+
+      // Action 1 ("Read Aloud") triggers LockScreenDoubtActionReceiver -> cancels notification & starts TTS
+      val readShadowPi = Shadows.shadowOf(actions[1].actionIntent)
+      val readIntent = readShadowPi.savedIntent
+      assertEquals(com.example.receiver.LockScreenDoubtActionReceiver.ACTION_READ_DOUBT_ALOUD, readIntent.action)
+      com.example.receiver.LockScreenDoubtActionReceiver().onReceive(app, readIntent)
+
+      composeTestRule.waitUntil(timeoutMillis = 6_000L) {
+        Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+        com.example.util.TtsManager.isSpeaking.value &&
+          com.example.util.TtsManager.currentlySpeakingDoubtId.value == doubt.id
+      }
+      assertEquals(null, shadowNm.getNotification(notifId))
+      com.example.util.TtsManager.stop()
+
+      // Verify Display Answer action renders Lock-Screen Answer Dialog over UI
+      composeTestRule.setContent {
+        MyApplicationTheme {
+          com.example.ui.DoubtSenseApp(
+            displayLockedAnswerDoubtId = doubt.id,
+            displayLockedAnswerTrigger = 1
+          )
+        }
+      }
+      composeTestRule.waitUntil(timeoutMillis = 6_000L) {
+        Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+        try {
+          composeTestRule.onNodeWithTag("locked_screen_answer_dialog").assertIsDisplayed()
+          true
+        } catch (_: AssertionError) {
+          false
+        }
+      }
+      composeTestRule.onNodeWithTag("locked_answer_read_aloud_button").assertIsDisplayed()
+      composeTestRule.onNodeWithTag("locked_answer_close_button").assertIsDisplayed().performClick()
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithTag("locked_screen_answer_dialog").assertDoesNotExist()
+    } finally {
+      com.example.util.TtsManager.stop()
+      Shadows.shadowOf(keyguardManager).setKeyguardLocked(false)
+      Shadows.shadowOf(powerManager).setIsInteractive(true)
+      notificationManager.cancelAll()
+      ListeningStateManager.clearTranscript()
+    }
+  }
+
+  @Test
+  @Config(sdk = [34], qualifiers = "w411dp-h915dp")
+  fun `lockedScreen passive listening ignores private conversation doubts and sends no notification`(): Unit = kotlinx.coroutines.runBlocking {
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    app.getSharedPreferences("doubtsense_prefs", Context.MODE_PRIVATE).edit().clear().apply()
+    com.example.util.AppPreferencesManager.init(app)
+    ListeningStateManager.initRepository(app)
+    val repo = ListeningStateManager.getRepository(app)
+    repo.clearAll()
+    ListeningStateManager.clearTranscript()
+
+    val keyguardManager = app.getSystemService(Context.KEYGUARD_SERVICE) as android.app.KeyguardManager
+    Shadows.shadowOf(keyguardManager).setKeyguardLocked(true)
+    val notificationManager = app.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    val shadowNm = Shadows.shadowOf(notificationManager)
+    notificationManager.cancelAll()
+
+    try {
+      ListeningStateManager.onUtteranceFinalized(
+        utterance = "Why didn't Sarah reply to my text or pick up my car keys?",
+        context = app,
+        isExplicitQuery = false
+      )
+      composeTestRule.waitUntil(timeoutMillis = 6_000L) {
+        Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+        !ListeningStateManager.isAnalyzing.value &&
+          ListeningStateManager.liveChatTurns.value.isNotEmpty()
+      }
+
+      assertEquals(null, ListeningStateManager.latestDetectedDoubt.value)
+      assertTrue(repo.getAllDoubtsOnce().isEmpty())
+      assertTrue(
+        "No doubt notification should be sent for private conversation doubts",
+        shadowNm.allNotifications.isEmpty()
+      )
+    } finally {
+      Shadows.shadowOf(keyguardManager).setKeyguardLocked(false)
+      notificationManager.cancelAll()
+      ListeningStateManager.clearTranscript()
+    }
+  }
+
+  @Test
+  @Config(sdk = [34], qualifiers = "w411dp-h915dp")
+  fun `dashboardScreen switches operating modes persists preferences and gates classroom listening on consent`(): Unit = kotlinx.coroutines.runBlocking {
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    app.getSharedPreferences("doubtsense_prefs", Context.MODE_PRIVATE).edit().clear().apply()
+    com.example.util.AppPreferencesManager.init(app)
+    ListeningStateManager.clearTranscript()
+
+    try {
+      composeTestRule.setContent {
+        MyApplicationTheme {
+          com.example.ui.screens.DashboardScreen(
+            onNavigateToHistory = {},
+            onNavigateToSettings = {},
+            onOpenRealtimeHighlighter = {}
+          )
+        }
+      }
+      composeTestRule.waitForIdle()
+
+      composeTestRule.onNodeWithTag("operating_mode_selector_card").assertIsDisplayed()
+      composeTestRule.onNodeWithTag("mode_card_personal_learning").assertIsDisplayed()
+      composeTestRule.onNodeWithTag("mode_card_universal_conversation").assertIsDisplayed().performClick()
+      composeTestRule.waitForIdle()
+
+      assertEquals(
+        com.example.ai.OperatingMode.UNIVERSAL_CONVERSATION,
+        com.example.ai.OperatingModeController.activeMode.value
+      )
+      composeTestRule.onNodeWithTag("universal_scope_own_speech_chip").assertIsDisplayed()
+      composeTestRule.onNodeWithTag("universal_scope_consenting_chip").assertIsDisplayed().performClick()
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithTag("universal_consent_switch").assertIsDisplayed().performClick()
+      composeTestRule.waitForIdle()
+      assertTrue(com.example.ai.OperatingModeController.universalConsentGranted.value)
+
+      // Switch to Classroom Intelligence -> requires consent before startListening
+      composeTestRule.onNodeWithTag("mode_card_classroom_intelligence").assertIsDisplayed().performClick()
+      composeTestRule.waitForIdle()
+      assertEquals(
+        com.example.ai.OperatingMode.CLASSROOM_INTELLIGENCE,
+        com.example.ai.OperatingModeController.activeMode.value
+      )
+      assertFalse(com.example.ai.OperatingModeController.classroomConsentGranted.value)
+
+      ListeningStateManager.startListening(app)
+      assertTrue(
+        ListeningStateManager.statusMessage.value?.contains("consent", ignoreCase = true) == true
+      )
+
+      composeTestRule.onNodeWithTag("classroom_consent_switch").assertIsDisplayed().performClick()
+      composeTestRule.waitForIdle()
+      assertTrue(com.example.ai.OperatingModeController.classroomConsentGranted.value)
+
+      // Verify preference survival across re-initialization
+      com.example.util.AppPreferencesManager.init(app)
+      assertEquals(
+        com.example.ai.OperatingMode.CLASSROOM_INTELLIGENCE,
+        com.example.util.AppPreferencesManager.operatingMode.value
+      )
+      assertTrue(com.example.util.AppPreferencesManager.classroomConsentGranted.value)
+    } finally {
+      app.getSharedPreferences("doubtsense_prefs", Context.MODE_PRIVATE).edit().clear().apply()
+      com.example.util.AppPreferencesManager.init(app)
+      ListeningStateManager.clearTranscript()
+    }
+  }
+
+  @Test
+  fun `intelligenceJsonValidator rejects malformed json and parses structured doubt classification`() {
+    val invalidMissingAnswer = """{"isDoubt": true, "subject": "Math", "topic": "Calculus"}"""
+    val invalidResult = com.example.data.model.IntelligenceJsonValidator.validateAndParseAiDoubtJson(
+      invalidMissingAnswer,
+      "Why do we use the chain rule?"
+    )
+    assertTrue(invalidResult is com.example.data.model.JsonValidationResult.Invalid)
+
+    val validJson = """
+      {
+        "isDoubt": true,
+        "subject": "Machine Learning",
+        "topic": "Backpropagation",
+        "mainConcept": "Chain Rule",
+        "doubtCategory": "Missing prerequisite",
+        "intent": "Understand how gradients flow backwards",
+        "importantConcepts": ["Chain Rule", "Gradient Descent"],
+        "possiblePrerequisiteConcepts": ["Differentiation", "Derivatives"],
+        "recommendedNextAction": "Explain differentiation prerequisite first",
+        "doubtType": "Mathematical derivation",
+        "doubtSnippet": "I don't get backpropagation without knowing derivatives",
+        "quickAnswer": "Backpropagation applies the calculus chain rule to compute loss gradients layer by layer.",
+        "detailedAnswer": "Step 1: Differentiate output loss. Step 2: Multiply local Jacobians using the chain rule.",
+        "confidence": 0.91
+      }
+    """.trimIndent()
+    val parsed = com.example.ai.ContextAnalysisService.parseJsonOrProseResult(
+      rawText = validJson,
+      trimmedSegment = "I don't get backpropagation without knowing derivatives",
+      surroundingContext = emptyList(),
+      factCheckingMode = false,
+      groundingSources = emptyList()
+    )
+    assertNotNull(parsed)
+    assertTrue(parsed!!.isDoubt)
+    assertEquals(com.example.data.model.DoubtCategory.MISSING_PREREQUISITE, parsed.doubtCategory)
+    assertEquals("Chain Rule", parsed.mainConcept)
+    assertTrue(parsed.prerequisiteConcepts.contains("Differentiation"))
+    assertNotNull(parsed.classification)
+    assertEquals(
+      com.example.data.model.DoubtCategory.MISSING_PREREQUISITE,
+      parsed.classification!!.doubtCategory
+    )
+  }
+
+  @Test
+  @Config(sdk = [34])
+  fun `doubtDatabase migration 6 to 7 preserves legacy rows and initializes knowledge graph tables`() = kotlinx.coroutines.runBlocking {
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    val dbName = "test_migration_6_to_7_${System.nanoTime()}.db"
+    val dbFile = app.getDatabasePath(dbName)
+    dbFile.parentFile?.mkdirs()
+
+    val rawDb = android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(dbFile, null)
+    rawDb.execSQL(
+      """
+      CREATE TABLE IF NOT EXISTS `conversation_sessions` (
+        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+        `startTime` INTEGER NOT NULL,
+        `endTime` INTEGER NOT NULL,
+        `title` TEXT NOT NULL,
+        `category` TEXT NOT NULL,
+        `transcriptJson` TEXT NOT NULL,
+        `transcriptPreview` TEXT NOT NULL,
+        `averageDoubtIntensity` REAL NOT NULL,
+        `peakDoubtIntensity` REAL NOT NULL,
+        `doubtCount` INTEGER NOT NULL,
+        `summary` TEXT NOT NULL,
+        `customTag` TEXT NOT NULL,
+        `isPinned` INTEGER NOT NULL,
+        `cloudId` TEXT NOT NULL,
+        `updatedAtMillis` INTEGER NOT NULL
+      )
+      """.trimIndent()
+    )
+    rawDb.execSQL(
+      """
+      CREATE TABLE IF NOT EXISTS `doubts` (
+        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+        `sessionId` INTEGER NOT NULL,
+        `timestamp` INTEGER NOT NULL,
+        `doubtSnippet` TEXT NOT NULL,
+        `topic` TEXT NOT NULL,
+        `quickAnswer` TEXT NOT NULL,
+        `detailedAnswer` TEXT NOT NULL,
+        `notificationSummary` TEXT NOT NULL,
+        `conversationalContext` TEXT NOT NULL,
+        `isAmbiguous` INTEGER NOT NULL,
+        `clarificationQuestion` TEXT,
+        `confidenceScore` REAL NOT NULL,
+        `isStarred` INTEGER NOT NULL,
+        `subject` TEXT NOT NULL,
+        `importantConcepts` TEXT NOT NULL,
+        `doubtType` TEXT NOT NULL,
+        `intent` TEXT NOT NULL,
+        `suggestedOptionsJson` TEXT NOT NULL,
+        `referenceMaterials` TEXT NOT NULL,
+        `conversationSuggestions` TEXT NOT NULL,
+        `userClarificationResponse` TEXT,
+        `clarificationHistory` TEXT NOT NULL,
+        `preferredStyle` TEXT NOT NULL,
+        `clarificationMode` TEXT NOT NULL,
+        `isResolvedWithClarification` INTEGER NOT NULL,
+        `isFactChecked` INTEGER NOT NULL,
+        `verificationStatus` TEXT NOT NULL,
+        `verificationSourcesJson` TEXT NOT NULL,
+        `customTag` TEXT NOT NULL,
+        `oneSentenceSummary` TEXT NOT NULL,
+        `cloudId` TEXT NOT NULL,
+        `sessionCloudId` TEXT NOT NULL,
+        `updatedAtMillis` INTEGER NOT NULL
+      )
+      """.trimIndent()
+    )
+    rawDb.execSQL(
+      """
+      INSERT INTO `conversation_sessions`
+      (`id`, `startTime`, `endTime`, `title`, `category`, `transcriptJson`, `transcriptPreview`, `averageDoubtIntensity`, `peakDoubtIntensity`, `doubtCount`, `summary`, `customTag`, `isPinned`, `cloudId`, `updatedAtMillis`)
+      VALUES (1, 1760000000000, 1760000060000, 'V6 Calculus Session', 'Mathematics', '["How does chain rule work?"]', 'How does chain rule work?', 0.80, 0.90, 1, 'Chain rule summary', 'Math', 0, 'session_v6_1', 1760000060000)
+      """.trimIndent()
+    )
+    rawDb.version = 6
+    rawDb.close()
+
+    val migratedDb = androidx.room.Room.databaseBuilder(
+      app,
+      com.example.data.local.DoubtDatabase::class.java,
+      dbName
+    )
+      .addMigrations(*com.example.data.local.DoubtDatabase.ALL_MIGRATIONS)
+      .allowMainThreadQueries()
+      .build()
+
+    try {
+      val sessions = migratedDb.conversationSessionDao().getAllSessionsOnce()
+      assertEquals(1, sessions.size)
+      assertEquals("V6 Calculus Session", sessions.first().title)
+
+      com.example.ai.KnowledgeGraphManager.ensureSeeded(migratedDb.conceptDao())
+      val prereqs = com.example.ai.KnowledgeGraphManager.findPrerequisiteChain(
+        conceptId = "backpropagation",
+        conceptDao = migratedDb.conceptDao()
+      )
+      assertTrue(
+        "Expected differentiation in prerequisite chain for backpropagation",
+        prereqs.any { it.conceptId == "differentiation" }
+      )
+    } finally {
+      migratedDb.close()
+      dbFile.delete()
+    }
+  }
+
+  @Test
+  fun `learningGapDetector detects missing differentiation prerequisite across chain rule gradient descent and backpropagation`() = kotlinx.coroutines.runBlocking {
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    val db = androidx.room.Room.inMemoryDatabaseBuilder(
+      app,
+      com.example.data.local.DoubtDatabase::class.java
+    ).allowMainThreadQueries().build()
+
+    try {
+      val questions = listOf(
+        Triple("How does the chain rule work on composite functions?", "Mathematics", "Chain Rule"),
+        Triple("Why does gradient descent move opposite the derivative slope?", "Machine Learning", "Gradient Descent"),
+        Triple("I am confused how backpropagation updates earlier network weights", "Machine Learning", "Backpropagation")
+      )
+
+      var latestGap: com.example.ai.LearningGapRecommendation? = null
+      questions.forEachIndexed { idx, (transcript, subj, topic) ->
+        val classification = com.example.data.model.StructuredDoubtClassification(
+          originalTranscript = transcript,
+          relevantContext = "",
+          subject = subj,
+          topic = topic,
+          mainConcept = topic,
+          doubtCategory = com.example.data.model.DoubtCategory.CONCEPTUAL_CONFUSION,
+          userIntent = "Understand $topic",
+          heuristicConfidence = 0.85f,
+          confidenceLabel = "Strong heuristic signal",
+          possiblePrerequisiteConcepts = listOf("Differentiation"),
+          recommendedNextAction = "Review prerequisites",
+          detectedLanguage = "English"
+        )
+        latestGap = com.example.ai.LearningGapDetector.recordDoubtAndDetectGap(
+          classification = classification,
+          doubtId = (idx + 1).toLong(),
+          sessionId = 10L,
+          conceptDao = db.conceptDao(),
+          learningProfileDao = db.learningProfileDao()
+        )
+      }
+
+      assertNotNull("Expected prerequisite gap recommendation after repeated downstream ML/calculus doubts", latestGap)
+      assertEquals("differentiation", latestGap!!.missingPrerequisiteId)
+      assertTrue(latestGap!!.dependentConceptsTriggered.size >= 2)
+      assertTrue(db.learningProfileDao().getAllMasteryOnce().isNotEmpty())
+      assertTrue(db.learningProfileDao().getAllEvidenceOnce().any { it.evidenceType == "PREREQUISITE_GAP" })
+    } finally {
+      db.close()
+    }
+  }
+
+  @Test
+  fun `learningGapRecommendationCard displays prerequisite title and triggers review action`() {
+    var clickedReview = false
+    val gap = com.example.ai.LearningGapRecommendation(
+      targetConceptId = "backpropagation",
+      targetConceptTitle = "Backpropagation",
+      missingPrerequisiteId = "differentiation",
+      missingPrerequisiteTitle = "Differentiation & Derivatives",
+      missingPrerequisiteSummary = "Instantaneous rate of change.",
+      dependentConceptsTriggered = listOf("Chain Rule", "Gradient Descent", "Backpropagation"),
+      severityScore = 0.88f,
+      reason = "Repeated doubts across Chain Rule, Gradient Descent, Backpropagation point to Differentiation & Derivatives.",
+      recommendationText = "Review prerequisite 'Differentiation & Derivatives' first."
+    )
+    composeTestRule.setContent {
+      MyApplicationTheme {
+        com.example.ui.components.LearningGapRecommendationCard(
+          recommendation = gap,
+          onReviewPrerequisite = { clickedReview = true },
+          onDismiss = {}
+        )
+      }
+    }
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithTag("learning_gap_banner").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("review_prerequisite_gap_button").assertIsDisplayed().performClick()
+    assertTrue(clickedReview)
+  }
+
+  @Test
+  fun `adaptiveLearningAgent selects mode appropriate actions and suppresses interruption on lock screen and universal mode`() {
+    val baseClassification = com.example.data.model.StructuredDoubtClassification(
+      originalTranscript = "Why does backpropagation need derivatives?",
+      relevantContext = "",
+      subject = "Machine Learning",
+      topic = "Backpropagation",
+      mainConcept = "Backpropagation",
+      doubtCategory = com.example.data.model.DoubtCategory.CONCEPTUAL_CONFUSION,
+      userIntent = "Understand backpropagation",
+      heuristicConfidence = 0.88f,
+      confidenceLabel = "Strong heuristic signal",
+      possiblePrerequisiteConcepts = listOf("Differentiation"),
+      recommendedNextAction = "Review Differentiation",
+      detectedLanguage = "English"
+    )
+
+    val gap = com.example.ai.LearningGapRecommendation(
+      targetConceptId = "backpropagation",
+      targetConceptTitle = "Backpropagation",
+      missingPrerequisiteId = "differentiation",
+      missingPrerequisiteTitle = "Differentiation & Derivatives",
+      missingPrerequisiteSummary = "Slope of tangent.",
+      dependentConceptsTriggered = listOf("Chain Rule", "Backpropagation"),
+      severityScore = 0.85f,
+      reason = "Shared prerequisite gap in Differentiation & Derivatives.",
+      recommendationText = "Learn Differentiation first."
+    )
+
+    // 1. Personal Learning Mode + Learning Gap -> TEACH_PREREQUISITE_FIRST
+    com.example.ai.OperatingModeController.selectMode(null, com.example.ai.OperatingMode.PERSONAL_LEARNING)
+    val personalDecision = com.example.ai.AdaptiveLearningAgent.decideIntervention(
+      classification = baseClassification,
+      operatingMode = com.example.ai.OperatingMode.PERSONAL_LEARNING,
+      learningGap = gap,
+      isDeviceLocked = false
+    )
+    assertEquals(com.example.ai.AgentAction.TEACH_PREREQUISITE_FIRST, personalDecision.selectedAction)
+    assertEquals(com.example.ai.ExplanationStrategy.PREREQUISITE_BRIDGE, personalDecision.explanationStrategy)
+    assertTrue(personalDecision.recommendUnderstandingCheck)
+
+    // 2. Device Locked -> never auto-speak TTS even in Personal Mode
+    val lockedDecision = com.example.ai.AdaptiveLearningAgent.decideIntervention(
+      classification = baseClassification,
+      operatingMode = com.example.ai.OperatingMode.PERSONAL_LEARNING,
+      isDeviceLocked = true
+    )
+    assertFalse(lockedDecision.allowTtsAutoSpeak)
+
+    // 3. Universal Conversation Mode -> SHORT_PRIVATE_TIP without unsolicited TTS
+    val universalPassive = com.example.ai.AdaptiveLearningAgent.decideIntervention(
+      classification = baseClassification,
+      operatingMode = com.example.ai.OperatingMode.UNIVERSAL_CONVERSATION,
+      userExplicitlyRequested = false
+    )
+    assertEquals(com.example.ai.AgentAction.SHORT_PRIVATE_TIP, universalPassive.selectedAction)
+    assertFalse(universalPassive.allowTtsAutoSpeak)
+
+    // 4. Classroom Intelligence Mode -> SILENT_RECORD_ONLY
+    val classroomDecision = com.example.ai.AdaptiveLearningAgent.decideIntervention(
+      classification = baseClassification,
+      operatingMode = com.example.ai.OperatingMode.CLASSROOM_INTELLIGENCE
+    )
+    assertEquals(com.example.ai.AgentAction.SILENT_RECORD_ONLY, classroomDecision.selectedAction)
+    assertFalse(classroomDecision.allowTtsAutoSpeak)
+
+    // 5. Ordinary conversation -> NO_ACTION
+    val casualDecision = com.example.ai.AdaptiveLearningAgent.decideIntervention(
+      classification = baseClassification.copy(doubtCategory = com.example.data.model.DoubtCategory.ORDINARY_CONVERSATION),
+      operatingMode = com.example.ai.OperatingMode.PERSONAL_LEARNING
+    )
+    assertEquals(com.example.ai.AgentAction.NO_ACTION, casualDecision.selectedAction)
+  }
+
+  @Test
+  fun `agentExecutionManager persists intervention history records helpfulness and agentExplanationCard displays reasoning`() = kotlinx.coroutines.runBlocking {
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    val db = androidx.room.Room.inMemoryDatabaseBuilder(
+      app,
+      com.example.data.local.DoubtDatabase::class.java
+    ).allowMainThreadQueries().build()
+
+    try {
+      val decision = com.example.ai.AgentDecision(
+        operatingMode = com.example.ai.OperatingMode.PERSONAL_LEARNING,
+        selectedAction = com.example.ai.AgentAction.WORKED_EXAMPLE,
+        explanationStrategy = com.example.ai.ExplanationStrategy.STEP_BY_STEP_EXAMPLE,
+        trigger = "Request for an example",
+        reason = "Concrete step-by-step walkthrough clarifies algorithmic steps faster.",
+        allowTtsAutoSpeak = false,
+        recommendUnderstandingCheck = true,
+        targetConceptId = "quicksort_mergesort"
+      )
+      val executed = com.example.ai.AgentExecutionManager.executeAndRecord(
+        decision = decision,
+        doubtId = 42L,
+        sessionId = 7L,
+        interventionDao = db.interventionDao()
+      )
+      assertTrue(executed.completedSafely)
+      assertNotNull(executed.persistedRowId)
+
+      com.example.ai.AgentExecutionManager.recordFeedback(
+        interventionId = executed.persistedRowId!!,
+        helpful = true,
+        interventionDao = db.interventionDao()
+      )
+      val saved = db.interventionDao().getAllInterventionsOnce()
+      assertEquals(1, saved.size)
+      assertEquals(true, saved.first().wasHelpful)
+      assertEquals("WORKED_EXAMPLE", saved.first().action)
+
+      var helpfulVote: Boolean? = null
+      var checkClicked = false
+      composeTestRule.setContent {
+        MyApplicationTheme {
+          com.example.ui.components.AgentExplanationCard(
+            decision = executed.decision,
+            helpfulVote = helpfulVote,
+            onVoteHelpful = { helpfulVote = it },
+            onStartUnderstandingCheck = { checkClicked = true }
+          )
+        }
+      }
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithTag("agent_decision_card").assertIsDisplayed()
+      composeTestRule.onNodeWithTag("agent_why_strategy_toggle").performClick()
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithTag("agent_reasoning_panel").assertIsDisplayed()
+      composeTestRule.onNodeWithTag("agent_check_understanding_button").performClick()
+      assertTrue(checkClicked)
+      composeTestRule.onNodeWithTag("agent_helpful_yes").performClick()
+      assertEquals(true, helpfulVote)
+    } finally {
+      db.close()
+    }
+  }
+
+  @Test
+  fun `understandingEvaluator distinguishes non-evidence from real explanations updates mastery and powers analytics`(): Unit = kotlinx.coroutines.runBlocking {
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    val db = androidx.room.Room.inMemoryDatabaseBuilder(
+      app,
+      com.example.data.local.DoubtDatabase::class.java
+    ).allowMainThreadQueries().build()
+
+    try {
+      // Empty state should report no fabricated metrics
+      val emptyAnalytics = com.example.ai.LearningAnalyticsEngine.computeProgressSnapshot(
+        masteries = db.learningProfileDao().getAllMasteryOnce(),
+        assessments = db.assessmentDao().getAllResultsOnce(),
+        doubts = emptyList()
+      )
+      assertFalse(emptyAnalytics.hasEnoughEvidence)
+      assertEquals(null, emptyAnalytics.understoodShare)
+
+      val prompt = com.example.ai.AssessmentQuestionGenerator.generateQuestion(
+        conceptId = "gradient_descent",
+        conceptTitle = "Gradient Descent",
+        subject = "Machine Learning"
+      )
+
+      // 1. Passive "yes" / "got it" must NOT count as UNDERSTOOD
+      val shallowEval = com.example.ai.UnderstandingEvaluator.evaluateAndPersist(
+        prompt = prompt,
+        learnerResponse = "yes got it",
+        assessmentDao = db.assessmentDao(),
+        learningProfileDao = db.learningProfileDao()
+      )
+      assertEquals(com.example.data.model.UnderstandingStatus.NOT_ENOUGH_EVIDENCE, shallowEval.status)
+
+      // 2. Explicit confusion -> NEEDS_REVISION
+      val confusedEval = com.example.ai.UnderstandingEvaluator.evaluateAndPersist(
+        prompt = prompt,
+        learnerResponse = "I am still confused why we subtract the gradient",
+        assessmentDao = db.assessmentDao(),
+        learningProfileDao = db.learningProfileDao()
+      )
+      assertEquals(com.example.data.model.UnderstandingStatus.NEEDS_REVISION, confusedEval.status)
+
+      // 3. Conceptual explanation -> UNDERSTOOD
+      val strongEval = com.example.ai.UnderstandingEvaluator.evaluateAndPersist(
+        prompt = prompt,
+        learnerResponse = "Because the gradient points in the direction of steepest ascent, we subtract it to move toward lower loss and minimize error.",
+        assessmentDao = db.assessmentDao(),
+        learningProfileDao = db.learningProfileDao()
+      )
+      assertEquals(com.example.data.model.UnderstandingStatus.UNDERSTOOD, strongEval.status)
+      assertNotNull(strongEval.updatedMastery)
+      assertTrue(strongEval.updatedMastery!!.verificationPassCount == 1)
+
+      val analytics = com.example.ai.LearningAnalyticsEngine.computeProgressSnapshot(
+        masteries = db.learningProfileDao().getAllMasteryOnce(),
+        assessments = db.assessmentDao().getAllResultsOnce(),
+        doubts = emptyList()
+      )
+      assertTrue(analytics.hasEnoughEvidence)
+      assertEquals(2, analytics.verificationCount) // 1 UNDERSTOOD + 1 NEEDS_REVISION (shallow excluded)
+      assertEquals(0.5f, analytics.understoodShare ?: -1f, 0.01f)
+
+      // 4. Verify Compose UI UnderstandingCheckCard interaction
+      var submittedText = ""
+      composeTestRule.setContent {
+        MyApplicationTheme {
+          com.example.ui.components.UnderstandingCheckCard(
+            prompt = prompt,
+            evaluation = strongEval,
+            onSubmitResponse = { submittedText = it },
+            onDismiss = {}
+          )
+        }
+      }
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithTag("understanding_check_card").assertIsDisplayed()
+      composeTestRule.onNodeWithTag("understanding_response_input")
+        .performTextInput("It steps opposite gradient to minimize loss")
+      composeTestRule.onNodeWithTag("understanding_submit_button").performClick()
+      assertTrue(submittedText.contains("minimize loss"))
+      composeTestRule.onNodeWithTag("understanding_result_badge")
+        .assertTextContains("Understood", substring = true)
+    } finally {
+      db.close()
+    }
+  }
+
+  @Test
+  @Config(sdk = [34])
+  fun `doubtDatabase migration 8 to 10 preserves tables and adds assessments and classroom tables`(): Unit = kotlinx.coroutines.runBlocking {
+    val dbName = "test_migration_8_to_10_${System.nanoTime()}.db"
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    val dbFile = app.getDatabasePath(dbName).apply { parentFile?.mkdirs() }
+    app.deleteDatabase(dbName)
+    try {
+      val sqliteDb = android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(dbFile, null)
+      sqliteDb.execSQL(
+        """
+        CREATE TABLE IF NOT EXISTS `conversation_sessions` (
+          `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `startTime` INTEGER NOT NULL,
+          `endTime` INTEGER NOT NULL, `title` TEXT NOT NULL, `category` TEXT NOT NULL,
+          `transcriptJson` TEXT NOT NULL, `transcriptPreview` TEXT NOT NULL,
+          `averageDoubtIntensity` REAL NOT NULL, `peakDoubtIntensity` REAL NOT NULL,
+          `doubtCount` INTEGER NOT NULL, `summary` TEXT NOT NULL, `customTag` TEXT NOT NULL,
+          `isPinned` INTEGER NOT NULL, `cloudId` TEXT NOT NULL, `updatedAtMillis` INTEGER NOT NULL
+        )
+        """.trimIndent()
+      )
+      sqliteDb.execSQL(
+        """
+        CREATE TABLE IF NOT EXISTS `doubts` (
+          `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `sessionId` INTEGER NOT NULL,
+          `timestamp` INTEGER NOT NULL, `doubtSnippet` TEXT NOT NULL, `topic` TEXT NOT NULL,
+          `quickAnswer` TEXT NOT NULL, `detailedAnswer` TEXT NOT NULL, `notificationSummary` TEXT NOT NULL,
+          `conversationalContext` TEXT NOT NULL, `isAmbiguous` INTEGER NOT NULL, `clarificationQuestion` TEXT,
+          `confidenceScore` REAL NOT NULL, `isStarred` INTEGER NOT NULL, `subject` TEXT NOT NULL,
+          `importantConcepts` TEXT NOT NULL, `doubtType` TEXT NOT NULL, `intent` TEXT NOT NULL,
+          `suggestedOptionsJson` TEXT NOT NULL, `referenceMaterials` TEXT NOT NULL,
+          `conversationSuggestions` TEXT NOT NULL, `userClarificationResponse` TEXT,
+          `clarificationHistory` TEXT NOT NULL, `preferredStyle` TEXT NOT NULL,
+          `clarificationMode` TEXT NOT NULL, `isResolvedWithClarification` INTEGER NOT NULL,
+          `isFactChecked` INTEGER NOT NULL, `verificationStatus` TEXT NOT NULL,
+          `verificationSourcesJson` TEXT NOT NULL, `customTag` TEXT NOT NULL,
+          `oneSentenceSummary` TEXT NOT NULL, `cloudId` TEXT NOT NULL, `sessionCloudId` TEXT NOT NULL,
+          `updatedAtMillis` INTEGER NOT NULL
+        )
+        """.trimIndent()
+      )
+      sqliteDb.execSQL("CREATE TABLE IF NOT EXISTS `concept_nodes` (`conceptId` TEXT NOT NULL PRIMARY KEY, `title` TEXT NOT NULL, `subject` TEXT NOT NULL, `summary` TEXT NOT NULL, `keywords` TEXT NOT NULL, `difficultyLevel` INTEGER NOT NULL)")
+      sqliteDb.execSQL("CREATE TABLE IF NOT EXISTS `concept_relationships` (`prerequisiteConceptId` TEXT NOT NULL, `dependentConceptId` TEXT NOT NULL, `strength` REAL NOT NULL, `relationType` TEXT NOT NULL, PRIMARY KEY(`prerequisiteConceptId`, `dependentConceptId`))")
+      sqliteDb.execSQL("CREATE TABLE IF NOT EXISTS `concept_mastery` (`conceptId` TEXT NOT NULL PRIMARY KEY, `conceptTitle` TEXT NOT NULL, `subject` TEXT NOT NULL, `doubtCount` INTEGER NOT NULL, `resolvedCount` INTEGER NOT NULL, `verificationPassCount` INTEGER NOT NULL, `verificationFailCount` INTEGER NOT NULL, `masteryLevel` REAL NOT NULL, `lastDoubtTimestamp` INTEGER NOT NULL, `lastReviewedTimestamp` INTEGER NOT NULL, `needsRevision` INTEGER NOT NULL, `recommendedPrerequisiteId` TEXT)")
+      sqliteDb.execSQL("CREATE TABLE IF NOT EXISTS `learning_evidence` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `conceptId` TEXT NOT NULL, `doubtId` INTEGER, `sessionId` INTEGER, `evidenceType` TEXT NOT NULL, `doubtCategory` TEXT NOT NULL, `summary` TEXT NOT NULL, `timestamp` INTEGER NOT NULL)")
+      sqliteDb.execSQL("CREATE TABLE IF NOT EXISTS `intervention_history` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `doubtId` INTEGER, `sessionId` INTEGER, `operatingMode` TEXT NOT NULL, `action` TEXT NOT NULL, `strategy` TEXT NOT NULL, `conceptId` TEXT NOT NULL, `reason` TEXT NOT NULL, `fallbackApplied` INTEGER NOT NULL, `wasHelpful` INTEGER, `timestamp` INTEGER NOT NULL)")
+      sqliteDb.version = 8
+      sqliteDb.close()
+
+      val migratedDb = androidx.room.Room.databaseBuilder(
+        app,
+        com.example.data.local.DoubtDatabase::class.java,
+        dbName
+      ).addMigrations(*com.example.data.local.DoubtDatabase.ALL_MIGRATIONS)
+        .allowMainThreadQueries()
+        .build()
+
+      try {
+        val repo = com.example.data.repository.ClassroomRepository(migratedDb.classroomDao())
+        val sessionId = repo.startSession("Migrated Lecture", "CS", consentConfirmed = true)
+        assertTrue(sessionId > 0L)
+        assertEquals("Migrated Lecture", migratedDb.classroomDao().getLatestClassroomSessionOnce()?.sessionTitle)
+      } finally {
+        migratedDb.close()
+      }
+    } finally {
+      app.deleteDatabase(dbName)
+    }
+  }
+
+  @Test
+  fun `classroomInsightEngine aggregates anonymised signals redacts PII and powers ClassroomDashboardScreen`(): Unit = kotlinx.coroutines.runBlocking {
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    com.example.ai.OperatingModeController.setClassroomConsentGranted(app, true)
+    val db = com.example.data.local.DoubtDatabase.getInstance(app)
+    val repo = com.example.data.repository.ClassroomRepository(db.classroomDao())
+    repo.clearAllClassroomData()
+
+    try {
+      val sessionId = repo.startSession(
+        title = "Neural Networks Lecture",
+        subject = "Machine Learning",
+        consentConfirmed = true
+      )
+
+      val signal1 = com.example.ai.HybridDoubtClassifier.buildClassification(
+        segment = "I don't understand activation functions like ReLU",
+        surroundingContext = emptyList(),
+        analysisResult = null
+      )
+      val signal2 = com.example.ai.HybridDoubtClassifier.buildClassification(
+        segment = "My name is Alice, email alice@example.com — why does ReLU activation function saturate?",
+        surroundingContext = emptyList(),
+        analysisResult = null
+      )
+      val signal3 = com.example.ai.HybridDoubtClassifier.buildClassification(
+        segment = "How does gradient descent work with backpropagation?",
+        surroundingContext = emptyList(),
+        analysisResult = null
+      )
+
+      com.example.ai.ClassroomInsightEngine.recordAnonymisedSignal(sessionId, signal1, db.classroomDao())
+      com.example.ai.ClassroomInsightEngine.recordAnonymisedSignal(sessionId, signal2, db.classroomDao())
+      val report = com.example.ai.ClassroomInsightEngine.recordAnonymisedSignal(sessionId, signal3, db.classroomDao())
+
+      assertEquals(3, report.totalConfusionSignals)
+      assertTrue(report.revisitRecommendations.any { it.contains("Activation Functions", ignoreCase = true) })
+      val clusters = db.classroomDao().getAggregatedDoubtsOnce(sessionId)
+      assertTrue(clusters.none { it.representativeQuestion.contains("alice@example.com") })
+      assertTrue(clusters.none { it.representativeQuestion.contains("Alice") })
+
+      var backPressed = false
+      composeTestRule.setContent {
+        MyApplicationTheme {
+          com.example.ui.screens.ClassroomDashboardScreen(
+            onBack = { backPressed = true }
+          )
+        }
+      }
+      composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+        composeTestRule.onAllNodes(hasTestTag("classroom_cluster_activation_functions"))
+          .fetchSemanticsNodes().isNotEmpty()
+      }
+      composeTestRule.onNodeWithTag("classroom_dashboard_screen")
+        .performScrollToNode(hasTestTag("classroom_report_editor"))
+      composeTestRule.onNodeWithTag("classroom_report_editor").assertIsDisplayed()
+      composeTestRule.onNodeWithTag("classroom_dashboard_screen")
+        .performScrollToNode(hasTestTag("classroom_approve_report_button"))
+      composeTestRule.onNodeWithTag("classroom_approve_report_button").performClick()
+      composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+        kotlinx.coroutines.runBlocking {
+          db.classroomDao().getSessionById(sessionId)?.reportStatus == "APPROVED"
+        }
+      }
+      assertEquals("APPROVED", db.classroomDao().getSessionById(sessionId)?.reportStatus)
+
+      composeTestRule.onNodeWithTag("classroom_dashboard_screen")
+        .performScrollToNode(hasTestTag("classroom_back_button"))
+      composeTestRule.onNodeWithTag("classroom_back_button").performClick()
+      assertTrue(backPressed)
+    } finally {
+      repo.clearAllClassroomData()
+      com.example.ai.OperatingModeController.setClassroomConsentGranted(app, false)
+    }
+  }
+
+  @Test
+  @Config(sdk = [34], qualifiers = "w411dp-h915dp")
+  fun `nonTypingUser_bareNicknameWake_opensHandsFreeVoiceAndAnswersSpokenDoubt`(): Unit = kotlinx.coroutines.runBlocking {
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    app.getSharedPreferences("doubtsense_prefs", Context.MODE_PRIVATE).edit().clear().apply()
+    com.example.util.AppPreferencesManager.init(app)
+    com.example.util.AppPreferencesManager.setWakeWordEnabled(app, true)
+    com.example.util.AppPreferencesManager.setWakeWordAutoLaunchVoice(app, true)
+    ListeningStateManager.clearTranscript()
+    ListeningStateManager.dismissWakeActivationBanner()
+    ListeningStateManager.resetWakeCooldownForTesting()
+    ListeningStateManager.setAutoReadAloud(false)
+    Shadows.shadowOf(app).grantPermissions(android.Manifest.permission.RECORD_AUDIO)
+
+    try {
+      // 1. User who cannot type says brand homophone + conversational wake phrase
+      val handled = ListeningStateManager.checkAndHandleWakeUtterance(
+        utterance = "Hey doubt since, wake up",
+        context = app,
+        isPartial = false
+      )
+      assertTrue(handled)
+      val banner = ListeningStateManager.wakeActivationBanner.value
+      assertNotNull(banner)
+      assertEquals("Hey DoubtSense", banner!!.nickname)
+      assertEquals("", banner.inlineCommand)
+      assertTrue(
+        "Conversational wake filler 'wake up' must not be sent as a doubt query",
+        ListeningStateManager.liveChatTurns.value.none { it.text.equals("wake up", ignoreCase = true) }
+      )
+
+      // 2. Spoken filler phrase inside follow-up capture should re-arm cleanly instead of submitting junk
+      val turnCountBefore = ListeningStateManager.liveChatTurns.value.size
+      composeTestRule.runOnUiThread {
+        ListeningStateManager.chatCaptureListener.onFinalTranscriptReady("Hey DoubtSense, I have a doubt")
+      }
+      composeTestRule.waitForIdle()
+      assertEquals(turnCountBefore, ListeningStateManager.liveChatTurns.value.size)
+
+      // 3. Spoken real doubt delivers doubt detection & explanation with zero typing
+      composeTestRule.runOnUiThread {
+        ListeningStateManager.chatCaptureListener.onFinalTranscriptReady("Why does warm air rise?")
+      }
+      composeTestRule.waitUntil(timeoutMillis = 8_000L) {
+        Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+        !ListeningStateManager.isAnalyzing.value && ListeningStateManager.threadDoubts.value.isNotEmpty()
+      }
+      assertTrue(
+        ListeningStateManager.liveChatTurns.value.any { it.text.contains("warm air", ignoreCase = true) }
+      )
+    } finally {
+      ListeningStateManager.resetWakeCooldownForTesting()
+      ListeningStateManager.dismissWakeActivationBanner()
+      ListeningStateManager.clearTranscript()
+    }
+  }
+
+  @Test
+  @Config(sdk = [34], qualifiers = "w411dp-h915dp")
+  fun `lockedScreenAnswersInlineWake_executesBackgroundFallbackWhenUiNotMounted`(): Unit = kotlinx.coroutines.runBlocking {
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    app.getSharedPreferences("doubtsense_prefs", Context.MODE_PRIVATE).edit().clear().apply()
+    com.example.util.AppPreferencesManager.init(app)
+    com.example.util.AppPreferencesManager.setWakeNickname(app, "Nova")
+    com.example.util.AppPreferencesManager.setWakeWordEnabled(app, true)
+    com.example.util.AppPreferencesManager.setPreferredVoiceSection(app, com.example.util.VoiceTargetSection.ANSWERS)
+    ListeningStateManager.initRepository(app)
+    ListeningStateManager.clearTranscript()
+    ListeningStateManager.dismissWakeActivationBanner()
+    ListeningStateManager.resetWakeCooldownForTesting()
+    ListeningStateManager.setAutoReadAloud(false)
+
+    val keyguardManager = app.getSystemService(Context.KEYGUARD_SERVICE) as android.app.KeyguardManager
+    Shadows.shadowOf(keyguardManager).setKeyguardLocked(true)
+
+    try {
+      val handled = ListeningStateManager.checkAndHandleWakeUtterance(
+        utterance = "Hey Nova, why does warm air rise?",
+        context = app,
+        isPartial = false
+      )
+      assertTrue(handled)
+      assertNotNull(ListeningStateManager.pendingAnswerQuery.value)
+
+      // Without mounting AnswerEngineScreen, fallback consumes & answers after 1200ms
+      composeTestRule.waitUntil(timeoutMillis = 12_000L) {
+        Shadows.shadowOf(android.os.Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(350))
+        ListeningStateManager.pendingAnswerQuery.value == null &&
+          ListeningStateManager.latestDetectedDoubt.value != null
+      }
+      val answered = ListeningStateManager.latestDetectedDoubt.value
+      assertNotNull(answered)
+      assertTrue(answered!!.doubtSnippet.contains("warm air", ignoreCase = true))
+    } finally {
+      Shadows.shadowOf(keyguardManager).setKeyguardLocked(false)
+      ListeningStateManager.resetWakeCooldownForTesting()
+      ListeningStateManager.dismissWakeActivationBanner()
+      ListeningStateManager.clearTranscript()
+    }
+  }
+
+  @Test
+  @Config(sdk = [34], qualifiers = "w411dp-h915dp")
+  fun `settingsScreen_speakWakeNicknameButton_displaysAccessibleMicControlWithoutCrashing`() {
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    app.getSharedPreferences("doubtsense_prefs", Context.MODE_PRIVATE).edit().clear().apply()
+    com.example.util.AppPreferencesManager.init(app)
+    ListeningStateManager.stopWakeWordStandby(app, playStopCue = false)
+    com.example.util.AppPreferencesManager.setWakeWordEnabled(app, false)
+    Shadows.shadowOf(app).grantPermissions(android.Manifest.permission.RECORD_AUDIO)
+
+    composeTestRule.setContent {
+      MyApplicationTheme {
+        SettingsScreen()
+      }
+    }
+    composeTestRule.waitForIdle()
+
+    composeTestRule.onNodeWithTag("settings_list")
+      .performScrollToNode(hasTestTag("speak_wake_nickname_button"))
+    composeTestRule.onNodeWithTag("speak_wake_nickname_button")
+      .assertIsDisplayed()
+      .performClick()
+    composeTestRule.waitForIdle()
+
+    // Ensure graceful fallback without crashing on test runtime without hardware SpeechRecognizer
+    composeTestRule.onNodeWithTag("wake_word_settings_card").assertIsDisplayed()
+    ListeningStateManager.stopWakeWordStandby(app, playStopCue = false)
+  }
+
+  @Test
+  @Config(sdk = [34], qualifiers = "w411dp-h915dp")
+  fun `headlessBackgroundService_stickyNullIntentRestartAndTaskRemoved_preservesWakeStandby`() {
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    app.getSharedPreferences("doubtsense_prefs", Context.MODE_PRIVATE).edit().clear().apply()
+    com.example.util.AppPreferencesManager.init(app)
+    com.example.util.AppPreferencesManager.setWakeWordEnabled(app, true)
+    com.example.util.AppPreferencesManager.setLockScreenAccessEnabled(app, true)
+    Shadows.shadowOf(app).grantPermissions(android.Manifest.permission.RECORD_AUDIO)
+
+    val controller = Robolectric.buildService(com.example.service.DoubtSenseListeningService::class.java)
+    val service = controller.create().get()
+    try {
+      // Null-intent OS sticky restart restores wake standby even without MainActivity open
+      val stickyFlags = service.onStartCommand(null, 0, 1)
+      assertEquals(android.app.Service.START_STICKY, stickyFlags)
+      assertTrue(ListeningStateManager.wakeStandbyActive.value)
+
+      // Swiping the app out of Recents preserves standby when wake word is enabled
+      service.onTaskRemoved(android.content.Intent())
+      assertTrue(ListeningStateManager.wakeStandbyActive.value)
+
+      // When wake word is disabled, null-intent restart stops cleanly
+      com.example.util.AppPreferencesManager.setWakeWordEnabled(app, false)
+      ListeningStateManager.stopWakeWordStandby(app, playStopCue = false)
+      val stopFlags = service.onStartCommand(null, 0, 2)
+      assertEquals(android.app.Service.START_NOT_STICKY, stopFlags)
+    } finally {
+      controller.destroy()
+      ListeningStateManager.stopWakeWordStandby(app, playStopCue = false)
+    }
+  }
+
+  @Test
+  @Config(sdk = [34], qualifiers = "w411dp-h915dp")
+  fun `bootAndPackageReplacedReceiver_resumesWakeStandbyWhenEnabled`() {
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    app.getSharedPreferences("doubtsense_prefs", Context.MODE_PRIVATE).edit().clear().apply()
+    com.example.util.AppPreferencesManager.init(app)
+    com.example.util.AppPreferencesManager.setWakeWordEnabled(app, true)
+    Shadows.shadowOf(app).grantPermissions(android.Manifest.permission.RECORD_AUDIO)
+    ListeningStateManager.stopWakeWordStandby(app, playStopCue = false)
+
+    val shadowApp = Shadows.shadowOf(app)
+    shadowApp.clearStartedServices()
+
+    val receiver = com.example.receiver.ExportReminderReceiver()
+    receiver.onReceive(app, android.content.Intent(android.content.Intent.ACTION_BOOT_COMPLETED))
+    val afterBootService = shadowApp.nextStartedService
+    assertNotNull("Expected BOOT_COMPLETED to resume wake standby service", afterBootService)
+    assertEquals(
+      com.example.service.DoubtSenseListeningService.ACTION_START_WAKE_STANDBY,
+      afterBootService!!.action
+    )
+    assertTrue(ListeningStateManager.wakeStandbyActive.value)
+
+    ListeningStateManager.stopWakeWordStandby(app, playStopCue = false)
+    shadowApp.clearStartedServices()
+    receiver.onReceive(app, android.content.Intent(android.content.Intent.ACTION_MY_PACKAGE_REPLACED))
+    val afterReplaceService = shadowApp.nextStartedService
+    assertNotNull("Expected MY_PACKAGE_REPLACED to resume wake standby service", afterReplaceService)
+    assertEquals(
+      com.example.service.DoubtSenseListeningService.ACTION_START_WAKE_STANDBY,
+      afterReplaceService!!.action
+    )
+
+    ListeningStateManager.stopWakeWordStandby(app, playStopCue = false)
+  }
+
+  @Test
+  @Config(sdk = [34], qualifiers = "w411dp-h915dp")
+  fun `lockedAndAppClosed_bareWakeFollowUpAndColdStartReadAloud_worksHeadless`(): Unit = kotlinx.coroutines.runBlocking {
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    app.getSharedPreferences("doubtsense_prefs", Context.MODE_PRIVATE).edit().clear().apply()
+    com.example.util.AppPreferencesManager.init(app)
+    com.example.util.AppPreferencesManager.setWakeNickname(app, "Hey DoubtSense")
+    com.example.util.AppPreferencesManager.setWakeWordEnabled(app, true)
+    com.example.util.AppPreferencesManager.setWakeWordAutoLaunchVoice(app, true)
+    com.example.util.AppPreferencesManager.setLockScreenAccessEnabled(app, true)
+    com.example.util.AppPreferencesManager.setNotifySummaries(app, true)
+    ListeningStateManager.initRepository(app)
+    val repo = ListeningStateManager.getRepository(app)
+    repo.clearAll()
+    ListeningStateManager.clearTranscript()
+    ListeningStateManager.dismissWakeActivationBanner()
+    ListeningStateManager.resetWakeCooldownForTesting()
+    ListeningStateManager.setUiInForeground(false)
+    ListeningStateManager.setAutoReadAloud(true)
+    com.example.util.TtsManager.stop()
+    Shadows.shadowOf(app).grantPermissions(android.Manifest.permission.RECORD_AUDIO)
+
+    val keyguardManager = app.getSystemService(Context.KEYGUARD_SERVICE) as android.app.KeyguardManager
+    Shadows.shadowOf(keyguardManager).setKeyguardLocked(true)
+    val powerManager = app.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
+    Shadows.shadowOf(powerManager).setIsInteractive(false)
+    val notificationManager = app.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    val shadowNm = Shadows.shadowOf(notificationManager)
+    notificationManager.cancelAll()
+
+    val serviceController = Robolectric.buildService(com.example.service.DoubtSenseListeningService::class.java)
+    val service = serviceController.create().get()
+    val shadowApp = Shadows.shadowOf(app)
+
+    try {
+      // Arm standby cleanly in background service
+      val standbyIntent = android.content.Intent(app, com.example.service.DoubtSenseListeningService::class.java).apply {
+        action = com.example.service.DoubtSenseListeningService.ACTION_START_WAKE_STANDBY
+      }
+      service.onStartCommand(standbyIntent, 0, 1)
+      shadowApp.clearStartedServices()
+
+      // 1. User speaks bare nickname while phone is locked and app UI is not open
+      val handled = ListeningStateManager.checkAndHandleWakeUtterance(
+        utterance = "Hey DoubtSense",
+        context = app,
+        isPartial = false
+      )
+      assertTrue(handled)
+
+      val followUpServiceIntent = shadowApp.nextStartedService
+      assertNotNull("Expected bare wake while locked to start follow-up inside FGS", followUpServiceIntent)
+      assertEquals(
+        com.example.service.DoubtSenseListeningService.ACTION_START_WAKE_FOLLOWUP,
+        followUpServiceIntent!!.action
+      )
+
+      // 2. Service enters follow-up mode and receives a single-concept spoken doubt ("photosynthesis")
+      service.onStartCommand(followUpServiceIntent, 0, 2)
+      val resultsBundle = android.os.Bundle().apply {
+        putStringArrayList(
+          android.speech.SpeechRecognizer.RESULTS_RECOGNITION,
+          arrayListOf("photosynthesis")
+        )
+      }
+      service.onResults(resultsBundle)
+
+      composeTestRule.waitUntil(timeoutMillis = 10_000L) {
+        Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+        ListeningStateManager.latestDetectedDoubt.value != null && !ListeningStateManager.isAnalyzing.value
+      }
+
+      val doubt = ListeningStateManager.latestDetectedDoubt.value!!
+      assertTrue(doubt.doubtSnippet.contains("photosynthesis", ignoreCase = true))
+      val notifId = NotificationHelper.doubtNotificationId(doubt.id)
+      val postedNotification = shadowNm.getNotification(notifId)
+      assertNotNull("Expected lock-screen doubt prompt notification even with app closed", postedNotification)
+      assertFalse("Must not auto-speak unsolicited while phone is locked", com.example.util.TtsManager.isSpeaking.value)
+
+      // 3. User taps Read Aloud from the lock-screen notification without opening MainActivity
+      val readIntent = Shadows.shadowOf(postedNotification!!.actions[1].actionIntent).savedIntent
+      com.example.receiver.LockScreenDoubtActionReceiver().onReceive(app, readIntent)
+      composeTestRule.waitUntil(timeoutMillis = 6_000L) {
+        Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+        com.example.util.TtsManager.isSpeaking.value &&
+          com.example.util.TtsManager.currentlySpeakingDoubtId.value == doubt.id
+      }
+    } finally {
+      com.example.util.TtsManager.stop()
+      serviceController.destroy()
+      Shadows.shadowOf(keyguardManager).setKeyguardLocked(false)
+      Shadows.shadowOf(powerManager).setIsInteractive(true)
+      notificationManager.cancelAll()
+      ListeningStateManager.stopWakeWordStandby(app, playStopCue = false)
+      ListeningStateManager.resetWakeCooldownForTesting()
+      ListeningStateManager.dismissWakeActivationBanner()
+      ListeningStateManager.clearTranscript()
+    }
+  }
+
+  @Test
+  @Config(sdk = [34], qualifiers = "w411dp-h915dp")
+  fun `foregroundService_liveSensePersistentNotification_supportsPauseResumeStopAndStickyRestart`() {
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    app.getSharedPreferences("doubtsense_prefs", Context.MODE_PRIVATE).edit().clear().apply()
+    com.example.util.AppPreferencesManager.init(app)
+    com.example.util.AppPreferencesManager.setWakeWordEnabled(app, false)
+    com.example.util.AppPreferencesManager.setLockScreenAccessEnabled(app, true)
+    Shadows.shadowOf(app).grantPermissions(
+      android.Manifest.permission.RECORD_AUDIO,
+      android.Manifest.permission.POST_NOTIFICATIONS
+    )
+    ListeningStateManager.stopListening(app)
+
+    val notificationManager = app.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    val shadowNm = Shadows.shadowOf(notificationManager)
+    notificationManager.cancelAll()
+
+    val controller = Robolectric.buildService(com.example.service.DoubtSenseListeningService::class.java)
+    val service = controller.create().get()
+    val shadowService = Shadows.shadowOf(service)
+
+    try {
+      // 1. Start Live Sense foreground service -> posts ongoing VISIBILITY_PUBLIC persistent notification
+      val startIntent = android.content.Intent(app, com.example.service.DoubtSenseListeningService::class.java).apply {
+        action = com.example.service.DoubtSenseListeningService.ACTION_START
+      }
+      val startFlags = service.onStartCommand(startIntent, 0, 1)
+      assertEquals(android.app.Service.START_STICKY, startFlags)
+      assertEquals(com.example.service.ListeningState.LISTENING, ListeningStateManager.listeningState.value)
+
+      val fgNotif = shadowNm.getNotification(NotificationHelper.NOTIFICATION_LISTENING_ID)
+      assertNotNull("Persistent listening notification must be posted", fgNotif)
+      assertEquals(android.app.Notification.VISIBILITY_PUBLIC, fgNotif!!.visibility)
+      assertTrue((fgNotif.flags and android.app.Notification.FLAG_ONGOING_EVENT) != 0)
+      assertEquals(2, fgNotif.actions.size)
+      assertEquals("Pause", fgNotif.actions[0].title.toString())
+      assertEquals("Stop", fgNotif.actions[1].title.toString())
+
+      // 2. Notification Pause action -> updates state to PAUSED and flips notification button to Resume
+      val pauseIntent = Shadows.shadowOf(fgNotif.actions[0].actionIntent).savedIntent
+      service.onStartCommand(pauseIntent, 0, 2)
+      assertEquals(com.example.service.ListeningState.PAUSED, ListeningStateManager.listeningState.value)
+      val pausedNotif = shadowNm.getNotification(NotificationHelper.NOTIFICATION_LISTENING_ID)!!
+      assertEquals("Resume", pausedNotif.actions[0].title.toString())
+
+      // 3. Notification Resume action -> restores LISTENING and Pause button
+      val resumeIntent = Shadows.shadowOf(pausedNotif.actions[0].actionIntent).savedIntent
+      service.onStartCommand(resumeIntent, 0, 3)
+      assertEquals(com.example.service.ListeningState.LISTENING, ListeningStateManager.listeningState.value)
+      val resumedNotif = shadowNm.getNotification(NotificationHelper.NOTIFICATION_LISTENING_ID)!!
+      assertEquals("Pause", resumedNotif.actions[0].title.toString())
+
+      // 4. Minimize / swipe from recents + OS sticky null-intent restart -> keeps Live Sense alive
+      service.onTaskRemoved(android.content.Intent())
+      val stickyFlags = service.onStartCommand(null, 0, 4)
+      assertEquals(android.app.Service.START_STICKY, stickyFlags)
+      assertEquals(com.example.service.ListeningState.LISTENING, ListeningStateManager.listeningState.value)
+
+      // 5. Notification Stop action -> stops service, clears persisted mode & prevents sticky restart
+      val stopIntent = Shadows.shadowOf(resumedNotif.actions[1].actionIntent).savedIntent
+      val stopFlags = service.onStartCommand(stopIntent, 0, 5)
+      assertEquals(android.app.Service.START_NOT_STICKY, stopFlags)
+      assertTrue(shadowService.isStoppedBySelf)
+      assertEquals(com.example.service.ListeningState.IDLE, ListeningStateManager.listeningState.value)
+      assertEquals(
+        com.example.util.ActiveListeningSessionMode.NONE,
+        com.example.util.AppPreferencesManager.activeListeningSessionMode.value
+      )
+      assertEquals(android.app.Service.START_NOT_STICKY, service.onStartCommand(null, 0, 6))
+    } finally {
+      controller.destroy()
+      notificationManager.cancelAll()
+      ListeningStateManager.stopListening(app)
+    }
+  }
+
+  @Test
+  @Config(sdk = [34], qualifiers = "w411dp-h915dp")
+  fun `minimizedApp_doubtChoiceNotification_offersDisplayAndReadAloudAndResumesLiveMic`(): Unit = kotlinx.coroutines.runBlocking {
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    app.getSharedPreferences("doubtsense_prefs", Context.MODE_PRIVATE).edit().clear().apply()
+    com.example.util.AppPreferencesManager.init(app)
+    com.example.util.AppPreferencesManager.setNotifySummaries(app, true)
+    com.example.util.AppPreferencesManager.setWakeWordEnabled(app, false)
+    ListeningStateManager.initRepository(app)
+    ListeningStateManager.getRepository(app).clearAll()
+    ListeningStateManager.clearTranscript()
+    ListeningStateManager.setUiInForeground(false)
+    ListeningStateManager.setAutoReadAloud(true)
+    com.example.util.TtsManager.stop()
+    Shadows.shadowOf(app).grantPermissions(
+      android.Manifest.permission.RECORD_AUDIO,
+      android.Manifest.permission.POST_NOTIFICATIONS
+    )
+
+    val notificationManager = app.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    val shadowNm = Shadows.shadowOf(notificationManager)
+    notificationManager.cancelAll()
+
+    val controller = Robolectric.buildService(com.example.service.DoubtSenseListeningService::class.java)
+    val service = controller.create().get()
+    val shadowApp = Shadows.shadowOf(app)
+
+    try {
+      val startIntent = android.content.Intent(app, com.example.service.DoubtSenseListeningService::class.java).apply {
+        action = com.example.service.DoubtSenseListeningService.ACTION_START
+      }
+      service.onStartCommand(startIntent, 0, 1)
+
+      // Speak a technical physics question while app is minimized
+      val resultsBundle = android.os.Bundle().apply {
+        putStringArrayList(
+          android.speech.SpeechRecognizer.RESULTS_RECOGNITION,
+          arrayListOf("Why does warm air rise?")
+        )
+      }
+      service.onResults(resultsBundle)
+
+      composeTestRule.waitUntil(timeoutMillis = 10_000L) {
+        Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+        ListeningStateManager.latestDetectedDoubt.value != null && !ListeningStateManager.isAnalyzing.value
+      }
+
+      val doubt = ListeningStateManager.latestDetectedDoubt.value!!
+      val fgNotif = shadowNm.getNotification(NotificationHelper.NOTIFICATION_LISTENING_ID)
+      assertNotNull(fgNotif)
+
+      val notifId = NotificationHelper.doubtNotificationId(doubt.id)
+      val choiceNotif = shadowNm.getNotification(notifId)
+      assertNotNull("Expected minimized choice notification to be posted", choiceNotif)
+      assertEquals(android.app.Notification.VISIBILITY_PUBLIC, choiceNotif!!.visibility)
+      assertFalse("Must ask user before reading aloud when minimized", com.example.util.TtsManager.isSpeaking.value)
+
+      assertEquals(2, choiceNotif.actions.size)
+      assertEquals("Display Answer", choiceNotif.actions[0].title.toString())
+      assertEquals("Read Aloud", choiceNotif.actions[1].title.toString())
+
+      // Verify Display Answer intent launches MainActivity with EXTRA_DISPLAY_LOCKED_ANSWER
+      val displayIntent = Shadows.shadowOf(choiceNotif.actions[0].actionIntent).savedIntent
+      assertEquals(com.example.MainActivity::class.java.name, displayIntent.component?.className)
+      assertTrue(displayIntent.getBooleanExtra(com.example.MainActivity.EXTRA_DISPLAY_LOCKED_ANSWER, false))
+      assertEquals(doubt.id, displayIntent.getLongExtra(NotificationHelper.EXTRA_DOUBT_ID, -1L))
+
+      // Tap Read Aloud option -> cancels prompt notification, speaks TTS, then resumes Live Sense service
+      shadowApp.clearStartedServices()
+      val readIntent = Shadows.shadowOf(choiceNotif.actions[1].actionIntent).savedIntent
+      com.example.receiver.LockScreenDoubtActionReceiver().onReceive(app, readIntent)
+
+      composeTestRule.waitUntil(timeoutMillis = 6_000L) {
+        Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+        com.example.util.TtsManager.isSpeaking.value &&
+          com.example.util.TtsManager.currentlySpeakingDoubtId.value == doubt.id
+      }
+      assertEquals(null, shadowNm.getNotification(notifId))
+
+      // Finish TTS -> LockScreenDoubtActionReceiver must dispatch ACTION_RESUME_SILENT for Live Sense
+      com.example.util.TtsManager.stop()
+      composeTestRule.waitUntil(timeoutMillis = 6_000L) {
+        Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+        var foundResume = false
+        while (true) {
+          val svc = shadowApp.nextStartedService ?: break
+          if (svc.action == com.example.service.DoubtSenseListeningService.ACTION_RESUME_SILENT) {
+            foundResume = true
+            break
+          }
+        }
+        foundResume
+      }
+
+      // Verify Display Answer action dialog renders answer & controls cleanly
+      composeTestRule.setContent {
+        MyApplicationTheme {
+          com.example.ui.DoubtSenseApp(
+            displayLockedAnswerDoubtId = doubt.id,
+            displayLockedAnswerTrigger = 1
+          )
+        }
+      }
+      composeTestRule.waitUntil(timeoutMillis = 6_000L) {
+        Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+        try {
+          composeTestRule.onNodeWithTag("locked_screen_answer_dialog").assertIsDisplayed()
+          true
+        } catch (_: AssertionError) {
+          false
+        }
+      }
+      composeTestRule.onNodeWithTag("locked_answer_read_aloud_button").performClick()
+      composeTestRule.waitForIdle()
+      assertTrue(com.example.util.TtsManager.isSpeaking.value)
+      com.example.util.TtsManager.stop()
+      composeTestRule.onNodeWithTag("locked_answer_close_button").performClick()
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithTag("locked_screen_answer_dialog").assertDoesNotExist()
+    } finally {
+      com.example.util.TtsManager.stop()
+      controller.destroy()
+      notificationManager.cancelAll()
+      ListeningStateManager.stopListening(app)
+      ListeningStateManager.clearTranscript()
+    }
+  }
+
+  @Test
+  @Config(sdk = [34], qualifiers = "w411dp-h915dp")
+  fun `lockedScreen_liveSenseService_promptsChoiceNotificationAndResumesAfterReadAloud`(): Unit = kotlinx.coroutines.runBlocking {
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    app.getSharedPreferences("doubtsense_prefs", Context.MODE_PRIVATE).edit().clear().apply()
+    com.example.util.AppPreferencesManager.init(app)
+    com.example.util.AppPreferencesManager.setNotifySummaries(app, true)
+    com.example.util.AppPreferencesManager.setLockScreenAccessEnabled(app, true)
+    com.example.util.AppPreferencesManager.setWakeWordEnabled(app, false)
+    ListeningStateManager.initRepository(app)
+    ListeningStateManager.getRepository(app).clearAll()
+    ListeningStateManager.clearTranscript()
+    ListeningStateManager.setUiInForeground(false)
+    ListeningStateManager.setAutoReadAloud(true)
+    com.example.util.TtsManager.stop()
+    Shadows.shadowOf(app).grantPermissions(
+      android.Manifest.permission.RECORD_AUDIO,
+      android.Manifest.permission.POST_NOTIFICATIONS
+    )
+
+    val keyguardManager = app.getSystemService(Context.KEYGUARD_SERVICE) as android.app.KeyguardManager
+    Shadows.shadowOf(keyguardManager).setKeyguardLocked(true)
+    val powerManager = app.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
+    Shadows.shadowOf(powerManager).setIsInteractive(false)
+    val notificationManager = app.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    val shadowNm = Shadows.shadowOf(notificationManager)
+    notificationManager.cancelAll()
+
+    val controller = Robolectric.buildService(com.example.service.DoubtSenseListeningService::class.java)
+    val service = controller.create().get()
+    val shadowApp = Shadows.shadowOf(app)
+
+    try {
+      val startIntent = android.content.Intent(app, com.example.service.DoubtSenseListeningService::class.java).apply {
+        action = com.example.service.DoubtSenseListeningService.ACTION_START
+      }
+      service.onStartCommand(startIntent, 0, 1)
+
+      val resultsBundle = android.os.Bundle().apply {
+        putStringArrayList(
+          android.speech.SpeechRecognizer.RESULTS_RECOGNITION,
+          arrayListOf("I am confused about how ATP synthase works in mitochondria")
+        )
+      }
+      service.onResults(resultsBundle)
+
+      composeTestRule.waitUntil(timeoutMillis = 10_000L) {
+        Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+        ListeningStateManager.latestDetectedDoubt.value != null && !ListeningStateManager.isAnalyzing.value
+      }
+
+      val doubt = ListeningStateManager.latestDetectedDoubt.value!!
+      val notifId = NotificationHelper.doubtNotificationId(doubt.id)
+      val lockNotif = shadowNm.getNotification(notifId)
+      assertNotNull("Expected lock-screen choice notification", lockNotif)
+      assertEquals(android.app.Notification.VISIBILITY_PUBLIC, lockNotif!!.visibility)
+      assertEquals("Display Answer", lockNotif.actions[0].title.toString())
+      assertEquals("Read Aloud", lockNotif.actions[1].title.toString())
+      assertFalse(com.example.util.TtsManager.isSpeaking.value)
+
+      // Execute Read Aloud while phone stays locked -> speaks TTS then resumes Live Sense mic
+      shadowApp.clearStartedServices()
+      val readIntent = Shadows.shadowOf(lockNotif.actions[1].actionIntent).savedIntent
+      com.example.receiver.LockScreenDoubtActionReceiver().onReceive(app, readIntent)
+      composeTestRule.waitUntil(timeoutMillis = 6_000L) {
+        Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+        com.example.util.TtsManager.isSpeaking.value &&
+          com.example.util.TtsManager.currentlySpeakingDoubtId.value == doubt.id
+      }
+
+      com.example.util.TtsManager.stop()
+      composeTestRule.waitUntil(timeoutMillis = 6_000L) {
+        Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+        var foundResume = false
+        while (true) {
+          val svc = shadowApp.nextStartedService ?: break
+          if (svc.action == com.example.service.DoubtSenseListeningService.ACTION_RESUME_SILENT) {
+            foundResume = true
+            break
+          }
+        }
+        foundResume
+      }
+    } finally {
+      com.example.util.TtsManager.stop()
+      controller.destroy()
+      Shadows.shadowOf(keyguardManager).setKeyguardLocked(false)
+      Shadows.shadowOf(powerManager).setIsInteractive(true)
+      notificationManager.cancelAll()
+      ListeningStateManager.stopListening(app)
+      ListeningStateManager.clearTranscript()
+    }
+  }
+
+  @Test
+  @Config(sdk = [34], qualifiers = "w411dp-h915dp")
+  fun `settingsScreen_adjustsSpeechDetectionSensitivityAndSelectsCustomAiPersona`() {
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    app.getSharedPreferences("doubtsense_prefs", Context.MODE_PRIVATE).edit().clear().apply()
+    com.example.util.AppPreferencesManager.init(app)
+    ListeningStateManager.initRepository(app)
+    ListeningStateManager.refreshWakePowerPolicy(app)
+
+    composeTestRule.setContent {
+      MyApplicationTheme {
+        SettingsScreen()
+      }
+    }
+    composeTestRule.waitForIdle()
+
+    // 1. Adjust Speech Detection Sensitivity presets
+    composeTestRule.onNodeWithTag("settings_list")
+      .performScrollToNode(hasTestTag("speech_sensitivity_card"))
+    composeTestRule.onNodeWithTag("speech_sensitivity_badge")
+      .performScrollTo()
+      .assertTextContains("Balanced", substring = true)
+
+    composeTestRule.onNodeWithTag("speech_sensitivity_preset_HIGH").performScrollTo().performClick()
+    composeTestRule.waitForIdle()
+    assertEquals(0.90f, com.example.util.AppPreferencesManager.speechDetectionSensitivity.value, 0.01f)
+    composeTestRule.onNodeWithTag("speech_sensitivity_badge")
+      .assertTextContains("High • 90%", substring = true)
+
+    composeTestRule.onNodeWithTag("speech_sensitivity_preset_FOCUSED").performScrollTo().performClick()
+    composeTestRule.waitForIdle()
+    assertEquals(0.30f, com.example.util.AppPreferencesManager.speechDetectionSensitivity.value, 0.01f)
+    composeTestRule.onNodeWithTag("speech_sensitivity_badge")
+      .assertTextContains("Focused • 30%", substring = true)
+
+    // 2. Select built-in AI Persona and verify preview updates
+    composeTestRule.onNodeWithTag("settings_list")
+      .performScrollToNode(hasTestTag("ai_persona_settings_card"))
+    composeTestRule.onNodeWithTag("ai_persona_chip_CONCISE_ENGINEER").performScrollTo().performClick()
+    composeTestRule.waitForIdle()
+    assertEquals(
+      com.example.util.AiPersonaPreset.CONCISE_ENGINEER,
+      com.example.util.AppPreferencesManager.aiPersona.value
+    )
+    composeTestRule.onNodeWithTag("active_ai_persona_badge")
+      .assertTextContains("Concise Engineer", substring = true)
+
+    // 3. Switch to Custom Persona, validate error handling, then save custom instructions
+    composeTestRule.onNodeWithTag("ai_persona_chip_CUSTOM").performScrollTo().performClick()
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithTag("custom_persona_editor").performScrollTo().assertIsDisplayed()
+
+    composeTestRule.onNodeWithTag("custom_persona_prompt_input").performScrollTo().performTextReplacement("hi")
+    composeTestRule.onNodeWithTag("save_custom_persona_button").performScrollTo().performClick()
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithTag("custom_persona_error").performScrollTo().assertIsDisplayed()
+
+    composeTestRule.onNodeWithTag("custom_persona_name_input").performScrollTo().performTextReplacement("Exam Coach")
+    composeTestRule.onNodeWithTag("custom_persona_prompt_input")
+      .performScrollTo()
+      .performTextReplacement("Give short formulas and a quick comprehension check.")
+    composeTestRule.onNodeWithTag("save_custom_persona_button").performScrollTo().performClick()
+    composeTestRule.waitForIdle()
+
+    // 4. Re-initialize preferences from SharedPreferences to verify durable persistence
+    com.example.util.AppPreferencesManager.init(app)
+    assertEquals(0.30f, com.example.util.AppPreferencesManager.speechDetectionSensitivity.value, 0.01f)
+    assertEquals(
+      com.example.util.AiPersonaPreset.CUSTOM,
+      com.example.util.AppPreferencesManager.aiPersona.value
+    )
+    assertEquals("Exam Coach", com.example.util.AppPreferencesManager.customPersonaName.value)
+    assertEquals(
+      "Give short formulas and a quick comprehension check.",
+      com.example.util.AppPreferencesManager.customPersonaPrompt.value
+    )
+    assertTrue(com.example.util.AppPreferencesManager.activePersonaInstruction().contains("Exam Coach"))
+  }
+
+  @Test
+  @Config(sdk = [34], qualifiers = "w411dp-h915dp")
+  fun `lockedScreen_nicknameSwitchOnAndSpokenCommentsExecuteThroughService`() {
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    app.getSharedPreferences("doubtsense_prefs", Context.MODE_PRIVATE).edit().clear().apply()
+    com.example.util.AppPreferencesManager.init(app)
+    com.example.util.AppPreferencesManager.setWakeNickname(app, "Nova")
+    com.example.util.AppPreferencesManager.setWakeWordEnabled(app, true)
+    com.example.util.AppPreferencesManager.setLockScreenAccessEnabled(app, true)
+    com.example.util.AppPreferencesManager.setThemeMode(app, com.example.util.ThemeMode.LIGHT)
+    com.example.util.AppPreferencesManager.setSpeechSensitivityPreset(
+      app,
+      com.example.util.SpeechSensitivityPreset.BALANCED
+    )
+    ListeningStateManager.initRepository(app)
+    ListeningStateManager.clearTranscript()
+    ListeningStateManager.dismissWakeActivationBanner()
+    ListeningStateManager.resetWakeCooldownForTesting()
+    ListeningStateManager.setUiInForeground(false)
+    ListeningStateManager.setFactCheckingMode(false)
+    ListeningStateManager.selectOperatingMode(app, com.example.ai.OperatingMode.PERSONAL_LEARNING)
+    com.example.util.TtsManager.stop()
+    Shadows.shadowOf(app).grantPermissions(
+      android.Manifest.permission.RECORD_AUDIO,
+      android.Manifest.permission.POST_NOTIFICATIONS
+    )
+
+    val keyguardManager = app.getSystemService(Context.KEYGUARD_SERVICE) as android.app.KeyguardManager
+    Shadows.shadowOf(keyguardManager).setKeyguardLocked(true)
+    val powerManager = app.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
+    Shadows.shadowOf(powerManager).setIsInteractive(false)
+    val notificationManager = app.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    notificationManager.cancelAll()
+
+    val controller = Robolectric.buildService(com.example.service.DoubtSenseListeningService::class.java)
+    val service = controller.create().get()
+    val shadowApp = Shadows.shadowOf(app)
+
+    fun sendSpeechResult(phrase: String) {
+      val bundle = android.os.Bundle().apply {
+        putStringArrayList(
+          android.speech.SpeechRecognizer.RESULTS_RECOGNITION,
+          arrayListOf(phrase)
+        )
+      }
+      service.onResults(bundle)
+      Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+    }
+
+    try {
+      // 1. Start service in Wake Standby mode while phone screen is locked
+      val standbyIntent = android.content.Intent(app, com.example.service.DoubtSenseListeningService::class.java).apply {
+        action = com.example.service.DoubtSenseListeningService.ACTION_START_WAKE_STANDBY
+      }
+      service.onStartCommand(standbyIntent, 0, 1)
+      Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+
+      // 2. Call nickname to SWITCH ON Live Sense while phone is locked
+      shadowApp.clearNextStartedActivities()
+      shadowApp.clearStartedServices()
+      ListeningStateManager.resetWakeCooldownForTesting()
+      sendSpeechResult("Hey Nova, switch on live sense")
+
+      val launched = shadowApp.nextStartedActivity
+      assertNotNull("Expected nickname switch-on while locked to launch MainActivity", launched)
+      assertTrue(launched!!.getBooleanExtra(com.example.MainActivity.EXTRA_WAKE_FROM_LOCKED, false))
+
+      val startServiceIntent = shadowApp.nextStartedService
+      assertNotNull("Expected switch-on command to start foreground listening service", startServiceIntent)
+      assertEquals(com.example.service.DoubtSenseListeningService.ACTION_START, startServiceIntent!!.action)
+      service.onStartCommand(startServiceIntent, 0, 2)
+      Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+      assertEquals(com.example.service.ListeningState.LISTENING, ListeningStateManager.listeningState.value)
+
+      // 3. Issue spoken action comments via nickname while locked
+      ListeningStateManager.resetWakeCooldownForTesting()
+      sendSpeechResult("Hey Nova, switch to dark mode")
+      assertEquals(com.example.util.ThemeMode.DARK, com.example.util.AppPreferencesManager.themeMode.value)
+
+      ListeningStateManager.resetWakeCooldownForTesting()
+      sendSpeechResult("Hey Nova, turn on fact check")
+      assertTrue(ListeningStateManager.factCheckingMode.value)
+
+      ListeningStateManager.resetWakeCooldownForTesting()
+      sendSpeechResult("Hey Nova, high sensitivity")
+      assertEquals(0.90f, com.example.util.AppPreferencesManager.speechDetectionSensitivity.value, 0.01f)
+
+      // 4. Even with wakeWordEnabled turned OFF while actively listening, calling nickname executes action comment
+      com.example.util.AppPreferencesManager.setWakeWordEnabled(app, false)
+      ListeningStateManager.onUtteranceFinalized(
+        utterance = "Why does convection circulate warm air?",
+        context = app,
+        isExplicitQuery = true
+      )
+      composeTestRule.waitUntil(timeoutMillis = 8_000L) {
+        Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+        ListeningStateManager.latestDetectedDoubt.value != null && !ListeningStateManager.isAnalyzing.value
+      }
+
+      sendSpeechResult("Hey Nova, read the answer aloud")
+      assertTrue(
+        "Expected spoken read-aloud comment via nickname to speak answer on lock screen",
+        com.example.util.TtsManager.isSpeaking.value
+      )
+
+      // 5. Re-enable wake word, switch on Answers via nickname while locked, then silence-stop without waking activity
+      com.example.util.AppPreferencesManager.setWakeWordEnabled(app, true)
+      shadowApp.clearStartedServices()
+      ListeningStateManager.resetWakeCooldownForTesting()
+      sendSpeechResult("Hey Nova, turn on answers")
+      val answerServiceIntent = shadowApp.nextStartedService
+      assertNotNull(answerServiceIntent)
+      assertEquals(
+        com.example.service.DoubtSenseListeningService.ACTION_START_ANSWER_LISTENING,
+        answerServiceIntent!!.action
+      )
+      assertTrue(ListeningStateManager.answerMicActive.value)
+
+      shadowApp.clearNextStartedActivities()
+      ListeningStateManager.resetWakeCooldownForTesting()
+      sendSpeechResult("Hey Nova, switch off")
+      assertFalse(ListeningStateManager.answerMicActive.value)
+      org.junit.Assert.assertNull(
+        "Silent stop command must not pop MainActivity over lock screen",
+        shadowApp.nextStartedActivity
+      )
+    } finally {
+      com.example.util.TtsManager.stop()
+      controller.destroy()
+      Shadows.shadowOf(keyguardManager).setKeyguardLocked(false)
+      Shadows.shadowOf(powerManager).setIsInteractive(true)
+      notificationManager.cancelAll()
+      ListeningStateManager.stopWakeWordStandby(app, playStopCue = false)
+      ListeningStateManager.stopListening(app)
+      ListeningStateManager.clearTranscript()
+      ListeningStateManager.dismissWakeActivationBanner()
+    }
+  }
+
+  @Test
+  @Config(sdk = [34], qualifiers = "w411dp-h915dp")
+  fun `settingsScreen_customizesTriggerKeywordAliasesGreetingRuleAndReset`() {
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    app.getSharedPreferences("doubtsense_prefs", Context.MODE_PRIVATE).edit().clear().apply()
+    com.example.util.AppPreferencesManager.init(app)
+    ListeningStateManager.initRepository(app)
+    ListeningStateManager.clearTranscript()
+    ListeningStateManager.dismissWakeActivationBanner()
+    ListeningStateManager.resetWakeCooldownForTesting()
+    Shadows.shadowOf(app).grantPermissions(android.Manifest.permission.RECORD_AUDIO)
+
+    composeTestRule.setContent {
+      MyApplicationTheme {
+        SettingsScreen()
+      }
+    }
+    composeTestRule.waitForIdle()
+
+    // 1. Customize primary trigger keyword / nickname
+    composeTestRule.onNodeWithTag("settings_list")
+      .performScrollToNode(hasTestTag("wake_nickname_input"))
+    composeTestRule.onNodeWithTag("wake_nickname_input").performScrollTo().performTextReplacement("Orion")
+    composeTestRule.onNodeWithTag("save_wake_nickname_button").performScrollTo().performClick()
+    composeTestRule.waitForIdle()
+
+    assertEquals("Orion", com.example.util.AppPreferencesManager.wakeNickname.value)
+    composeTestRule.onNodeWithTag("active_trigger_keyword_badge")
+      .performScrollTo()
+      .assertTextContains("Orion", substring = true)
+
+    // 2. Add custom extra trigger keywords and validate duplicate handling
+    composeTestRule.onNodeWithTag("settings_list")
+      .performScrollToNode(hasTestTag("wake_alias_keywords_card"))
+    composeTestRule.onNodeWithTag("wake_alias_input").performScrollTo().performTextReplacement("Professor")
+    composeTestRule.onNodeWithTag("add_wake_alias_button").performScrollTo().performClick()
+    composeTestRule.waitForIdle()
+
+    composeTestRule.onNodeWithTag("wake_alias_input").performScrollTo().performTextReplacement("Coach")
+    composeTestRule.onNodeWithTag("add_wake_alias_button").performScrollTo().performClick()
+    composeTestRule.waitForIdle()
+
+    assertEquals(listOf("Professor", "Coach"), com.example.util.AppPreferencesManager.customTriggerKeywords.value)
+
+    composeTestRule.onNodeWithTag("wake_alias_input").performScrollTo().performTextReplacement("Coach")
+    composeTestRule.onNodeWithTag("add_wake_alias_button").performScrollTo().performClick()
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithTag("wake_alias_error").performScrollTo().assertIsDisplayed()
+
+    // 3. Enable "Require Greeting Prefix" toggle
+    composeTestRule.onNodeWithTag("wake_require_greeting_switch").performScrollTo().performClick()
+    composeTestRule.waitForIdle()
+    assertTrue(com.example.util.AppPreferencesManager.requireWakeGreetingPrefix.value)
+
+    // 4. Verify durable SharedPreferences persistence across re-initialization
+    com.example.util.AppPreferencesManager.init(app)
+    assertEquals("Orion", com.example.util.AppPreferencesManager.wakeNickname.value)
+    assertEquals(listOf("Professor", "Coach"), com.example.util.AppPreferencesManager.customTriggerKeywords.value)
+    assertTrue(com.example.util.AppPreferencesManager.requireWakeGreetingPrefix.value)
+
+    // 5. Remove an alias chip and test activating the app using the remaining alternate keyword
+    composeTestRule.onNodeWithTag("wake_alias_chip_Coach").performScrollTo().performClick()
+    composeTestRule.waitForIdle()
+    assertEquals(listOf("Professor"), com.example.util.AppPreferencesManager.customTriggerKeywords.value)
+
+    // Standalone "orion" must be ignored while requireWakeGreetingPrefix == true
+    ListeningStateManager.resetWakeCooldownForTesting()
+    assertFalse(
+      ListeningStateManager.checkAndHandleWakeUtterance(
+        utterance = "I looked at the Orion constellation",
+        context = app,
+        isPartial = false
+      )
+    )
+
+    // Greeting-prefixed custom extra keyword ("Hey Professor...") activates the app cleanly
+    val shadowApp = Shadows.shadowOf(app)
+    shadowApp.clearNextStartedActivities()
+    ListeningStateManager.resetWakeCooldownForTesting()
+    assertTrue(
+      ListeningStateManager.checkAndHandleWakeUtterance(
+        utterance = "Hey Professor, in answers what is entropy",
+        context = app,
+        isPartial = false
+      )
+    )
+    assertEquals("Professor", ListeningStateManager.wakeActivationBanner.value?.nickname)
+    ListeningStateManager.pendingAnswerQuery.value?.let {
+      ListeningStateManager.consumePendingAnswerQuery(it.id)
+    }
+
+    // 6. Verify active trigger badge shows +1 extra, then reset back to default trigger keyword settings
+    composeTestRule.onNodeWithTag("settings_list")
+      .performScrollToNode(hasTestTag("wake_word_settings_card"))
+    composeTestRule.onNodeWithTag("active_trigger_keyword_badge")
+      .performScrollTo()
+      .assertTextContains("+1 extra", substring = true)
+    composeTestRule.onNodeWithTag("reset_wake_nickname_button").performScrollTo().performClick()
+    composeTestRule.waitForIdle()
+    assertEquals(
+      com.example.util.AppPreferencesManager.DEFAULT_WAKE_NICKNAME,
+      com.example.util.AppPreferencesManager.wakeNickname.value
+    )
+    assertTrue(com.example.util.AppPreferencesManager.customTriggerKeywords.value.isEmpty())
+    assertFalse(com.example.util.AppPreferencesManager.requireWakeGreetingPrefix.value)
+
+    ListeningStateManager.stopWakeWordStandby(app, playStopCue = false)
+    ListeningStateManager.dismissWakeActivationBanner()
+    ListeningStateManager.clearTranscript()
+  }
 }
-
-
-

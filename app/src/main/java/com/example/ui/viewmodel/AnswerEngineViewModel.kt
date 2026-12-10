@@ -164,13 +164,16 @@ class AnswerEngineViewModel(
         }
 
         override fun onFinalTranscriptReady(transcript: String) {
-            val resolved = resolveTranscriptForAnswer(transcript) ?: run {
+            val resolved = resolveTranscriptForAnswer(transcript)
+            if (resolved == null) {
                 _uiState.value = AnswerEngineUiState.Idle
+                ListeningStateManager.resumeWakeStandbyIfIdle(getApplication())
                 return
             }
             _queryInput.value = resolved
             if (tryExecuteVoiceCommand(resolved)) {
                 _uiState.value = AnswerEngineUiState.Idle
+                ListeningStateManager.resumeWakeStandbyIfIdle(getApplication())
                 return
             }
             submitQueryToAnswerEngine(
@@ -185,6 +188,7 @@ class AnswerEngineViewModel(
 
         override fun onCaptureError(message: String) {
             _uiState.value = AnswerEngineUiState.Error(message = message, lastQuery = _queryInput.value)
+            ListeningStateManager.resumeWakeStandbyIfIdle(getApplication())
         }
     }
 
@@ -221,8 +225,11 @@ class AnswerEngineViewModel(
     fun startMicrophoneCapture() {
         activeJob?.cancel()
         val app = getApplication<Application>()
+        TtsManager.stop()
         if (ListeningStateManager.answerMicActive.value) {
             ListeningStateManager.stopAnswerSectionListening(app, playStopCue = false)
+        } else if (ListeningStateManager.wakeStandbyActive.value) {
+            ListeningStateManager.pauseWakeServiceForMicHandoff(app)
         }
         if (BatteryMonitor.shouldPauseBackgroundListening(app)) {
             _voiceCommandFeedback.value = "Battery Saver active: paused background listening at low battery"
@@ -238,8 +245,11 @@ class AnswerEngineViewModel(
         activeJob?.cancel()
         _preferDirectAudioCapture.value = true
         val app = getApplication<Application>()
+        TtsManager.stop()
         if (ListeningStateManager.answerMicActive.value) {
             ListeningStateManager.stopAnswerSectionListening(app, playStopCue = false)
+        } else if (ListeningStateManager.wakeStandbyActive.value) {
+            ListeningStateManager.pauseWakeServiceForMicHandoff(app)
         }
         if (BatteryMonitor.shouldPauseBackgroundListening(app)) {
             _voiceCommandFeedback.value = "Battery Saver active: paused background listening at low battery"
@@ -265,6 +275,7 @@ class AnswerEngineViewModel(
     fun cancelMicrophoneCapture() {
         voiceCaptureManager.cancelCapture()
         _uiState.value = AnswerEngineUiState.Idle
+        ListeningStateManager.resumeWakeStandbyIfIdle(getApplication())
     }
 
     fun onPermissionDenied(permanentlyDenied: Boolean = false) {
@@ -316,7 +327,11 @@ class AnswerEngineViewModel(
         submitQueryToAnswerEngine(query = followUpQuestion, capturedViaVoice = false)
     }
 
-    fun submitQueryToAnswerEngine(query: String, capturedViaVoice: Boolean) {
+    fun submitQueryToAnswerEngine(
+        query: String,
+        capturedViaVoice: Boolean,
+        forceSpeakAloud: Boolean = false
+    ) {
         val clean = query.trim()
         if (clean.isBlank()) {
             _uiState.value = AnswerEngineUiState.Error("No spoken or typed text found to answer.")
@@ -373,6 +388,7 @@ class AnswerEngineViewModel(
                         capturedViaVoice = capturedViaVoice,
                         responseLanguage = targetLanguage,
                         explanationDepth = AppPreferencesManager.explanationDepth.value,
+                        aiPersonaPrompt = AppPreferencesManager.activePersonaInstruction(),
                         onPartialText = { partial ->
                             _uiState.value = AnswerEngineUiState.GeneratingAnswer(
                                 query = clean,
@@ -396,7 +412,7 @@ class AnswerEngineViewModel(
                 _uiState.value = AnswerEngineUiState.Success(savedResult)
                 VibrationHelper.vibrateDoubtDetected(app)
 
-                if (ListeningStateManager.autoReadAloud.value) {
+                if (forceSpeakAloud || ListeningStateManager.autoReadAloud.value) {
                     TtsManager.speakAnswer(
                         app,
                         "${savedResult.topic}. ${savedResult.quickAnswer}",
@@ -429,6 +445,8 @@ class AnswerEngineViewModel(
                         lastQuery = clean
                     )
                 }
+            } finally {
+                ListeningStateManager.resumeWakeStandbyIfIdle(getApplication())
             }
         }
     }
@@ -527,9 +545,9 @@ class AnswerEngineViewModel(
         val clean = rawTranscript.trim()
         if (clean.isBlank()) return null
         if (AppPreferencesManager.wakeWordEnabled.value) {
-            val wakeMatch = WakeWordDetector.detectWakeNickname(clean, AppPreferencesManager.wakeNickname.value)
+            val wakeMatch = AppPreferencesManager.detectConfiguredWake(clean)
             if (wakeMatch.matched) {
-                val inline = wakeMatch.inlineCommand.trim()
+                val inline = WakeWordDetector.stripBareWakeFiller(wakeMatch.inlineCommand)
                 if (inline.isBlank()) {
                     _voiceCommandFeedback.value = "Awakened by \"${wakeMatch.nicknameUsed}\" — ready for your question"
                     return null
@@ -547,7 +565,12 @@ class AnswerEngineViewModel(
                 return inline
             }
         }
-        val directive = VoiceCommandProcessor.parseSectionQueryDirective(clean)
+        val strippedBare = WakeWordDetector.stripBareWakeFiller(clean)
+        if (strippedBare.isBlank()) {
+            _voiceCommandFeedback.value = "Listening — speak your full question clearly"
+            return null
+        }
+        val directive = VoiceCommandProcessor.parseSectionQueryDirective(strippedBare)
         if (directive != null) {
             if (directive.section == VoiceTargetSection.LIVE_SENSE) {
                 val app = getApplication<Application>()
@@ -557,11 +580,17 @@ class AnswerEngineViewModel(
             }
             return directive.query
         }
-        return clean
+        return strippedBare
     }
 
     internal fun tryExecuteVoiceCommand(transcript: String): Boolean {
-        val command = VoiceCommandProcessor.parseCommand(transcript) ?: return false
+        val nickMatch = AppPreferencesManager.detectConfiguredWake(transcript)
+        val effectiveTranscript = if (nickMatch.matched) {
+            WakeWordDetector.stripBareWakeFiller(nickMatch.inlineCommand)
+        } else {
+            transcript
+        }
+        val command = VoiceCommandProcessor.parseCommand(effectiveTranscript) ?: return false
         val app = getApplication<Application>()
         when (command) {
             VoiceCommand.EXPORT_HISTORY -> {
@@ -621,8 +650,21 @@ class AnswerEngineViewModel(
             }
             VoiceCommand.OPEN_HISTORY,
             VoiceCommand.OPEN_SETTINGS,
-            VoiceCommand.STOP_LISTENING -> {
-                ListeningStateManager.executeVoiceCommand(command, app)
+            VoiceCommand.STOP_LISTENING,
+            VoiceCommand.SWITCH_ON_APP,
+            VoiceCommand.READ_LAST_ANSWER,
+            VoiceCommand.STOP_SPEAKING,
+            VoiceCommand.ENABLE_AUTO_READ,
+            VoiceCommand.DISABLE_AUTO_READ,
+            VoiceCommand.ENABLE_FACT_CHECK,
+            VoiceCommand.DISABLE_FACT_CHECK,
+            VoiceCommand.MODE_PERSONAL,
+            VoiceCommand.MODE_UNIVERSAL,
+            VoiceCommand.MODE_CLASSROOM,
+            VoiceCommand.SENSITIVITY_HIGH,
+            VoiceCommand.SENSITIVITY_BALANCED,
+            VoiceCommand.SENSITIVITY_FOCUSED -> {
+                ListeningStateManager.executeVoiceCommand(command, app, fromWakeWord = nickMatch.matched)
                 _voiceCommandFeedback.value = "Voice command: ${command.description}"
             }
         }
@@ -662,6 +704,7 @@ class AnswerEngineViewModel(
                     capturedViaVoice = true,
                     responseLanguage = targetLanguage,
                     explanationDepth = AppPreferencesManager.explanationDepth.value,
+                    aiPersonaPrompt = AppPreferencesManager.activePersonaInstruction(),
                     onPartialText = { partial ->
                         _uiState.value = AnswerEngineUiState.GeneratingAnswer(
                             query = transcript,
@@ -707,6 +750,8 @@ class AnswerEngineViewModel(
                         lastQuery = _queryInput.value
                     )
                 }
+            } finally {
+                ListeningStateManager.resumeWakeStandbyIfIdle(getApplication())
             }
         }
     }

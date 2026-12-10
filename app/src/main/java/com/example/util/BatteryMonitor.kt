@@ -106,7 +106,8 @@ object BatteryMonitor {
         lowPowerMode: Boolean,
         configuredSensitivity: WakeSensitivityLevel,
         idleState: DeviceIdleState,
-        batteryStatus: DeviceBatteryStatus
+        batteryStatus: DeviceBatteryStatus,
+        speechDetectionSensitivity: Float = AppPreferencesManager.DEFAULT_SPEECH_SENSITIVITY
     ): IdleWakePolicy {
         val saverEngaged = powerSaverEnabled || batterySaverMode || batteryStatus.isPowerSaveMode
         val shouldThrottleIdle = saverEngaged && idleState.isIdle
@@ -123,14 +124,22 @@ object BatteryMonitor {
         val restartCooldownMs = when {
             shouldThrottleIdle -> 2500L
             saverEngaged || lowPowerMode -> 1100L
+            speechDetectionSensitivity >= 0.75f -> 320L
             else -> 400L
         }
         val minSilenceCompleteMs = when {
             shouldThrottleIdle -> 2200L
             saverEngaged || lowPowerMode -> 1400L
+            speechDetectionSensitivity >= 0.75f -> 600L
+            speechDetectionSensitivity <= 0.42f -> 1050L
             else -> 800L
         }
-        val minInputLengthMs = if (shouldThrottleIdle) 900L else 450L
+        val minInputLengthMs = when {
+            shouldThrottleIdle -> 900L
+            speechDetectionSensitivity >= 0.75f -> 350L
+            speechDetectionSensitivity <= 0.42f -> 600L
+            else -> 450L
+        }
         val holdContinuousWakeLock = !shouldThrottleIdle && !batteryStatus.isPowerSaveMode
 
         return IdleWakePolicy(
@@ -162,7 +171,8 @@ object BatteryMonitor {
             lowPowerMode = ListeningStateManager.lowPowerMode.value,
             configuredSensitivity = AppPreferencesManager.wakeSensitivity.value,
             idleState = idleState,
-            batteryStatus = batteryStatus
+            batteryStatus = batteryStatus,
+            speechDetectionSensitivity = AppPreferencesManager.speechDetectionSensitivity.value
         )
     }
 

@@ -1,6 +1,8 @@
 package com.example.util
 
 import android.content.Context
+import com.example.ai.ConversationAnalysisScope
+import com.example.ai.OperatingMode
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -22,10 +24,59 @@ enum class VoiceTargetSection(val label: String) {
     ANSWERS("Answers")
 }
 
+enum class ActiveListeningSessionMode {
+    NONE,
+    LIVE_SENSE,
+    ANSWERS,
+    WAKE_STANDBY
+}
+
 enum class WakeSensitivityLevel(val label: String, val description: String) {
     HIGH("High", "Fast partial-speech wake, fuzzy phonetic match, and mid-sentence triggers"),
     BALANCED("Balanced", "Accurate greeting and compound nickname matching with moderate battery use"),
     LOW_POWER("Strict Saver", "Exact nickname / greeting match only with zero partial scanning")
+}
+
+enum class SpeechSensitivityPreset(
+    val label: String,
+    val levelValue: Float,
+    val description: String
+) {
+    FOCUSED("Focused", 0.30f, "Triggers on explicit technical questions and clear hesitation while ignoring casual remarks"),
+    BALANCED("Balanced", 0.60f, "Balances direct and indirect confusion signals while keeping private speech filtered"),
+    HIGH("High", 0.90f, "Fastest pause capture and subtle confusion detection while protecting private conversations")
+}
+
+enum class AiPersonaPreset(
+    val label: String,
+    val tagline: String,
+    val systemInstruction: String
+) {
+    ACADEMIC_TUTOR(
+        label = "Academic Tutor",
+        tagline = "Structured definitions, core principles & worked examples",
+        systemInstruction = "Adopt an Academic Tutor persona: lead with the exact core principle or definition, follow with clear step-by-step mechanics, and ground the idea with a concise worked example."
+    ),
+    SOCRATIC_MENTOR(
+        label = "Socratic Mentor",
+        tagline = "Guiding intuition, assumptions & diagnostic questions",
+        systemInstruction = "Adopt a Socratic Mentor persona: explain the key intuition clearly, highlight the underlying assumption or cause-and-effect link, and conclude with a thoughtful guiding question to deepen active recall."
+    ),
+    CONCISE_ENGINEER(
+        label = "Concise Engineer",
+        tagline = "Crisp technical points, complexity & practical trade-offs",
+        systemInstruction = "Adopt a Concise Senior Engineer persona: skip filler, deliver tight technical explanations with exact mechanisms, time/space trade-offs or constraints, and critical edge cases."
+    ),
+    STUDY_BUDDY(
+        label = "Study Buddy",
+        tagline = "Warm everyday analogies & encouraging plain-language clarity",
+        systemInstruction = "Adopt a friendly Study Buddy persona: use relatable everyday analogies, approachable plain language, and encouraging step-by-step explanations before introducing formal jargon."
+    ),
+    CUSTOM(
+        label = "Custom Persona",
+        tagline = "Define your own AI voice, teaching style & custom instructions",
+        systemInstruction = ""
+    )
 }
 
 data class LanguageOption(
@@ -37,8 +88,8 @@ data class LanguageOption(
 
 /**
  * Centralized persisted preferences manager for DoubtSense themes, speech/AI languages,
- * listening mode, Power Saver wake sensitivity, explanation depth, notifications, haptics,
- * Battery Saver, Offline Mode, 30-day cleanup, and custom tags.
+ * listening mode, speech detection sensitivity, custom AI personas, Power Saver wake sensitivity,
+ * explanation depth, notifications, haptics, Battery Saver, Offline Mode, 30-day cleanup, and tags.
  */
 object AppPreferencesManager {
     private const val PREFS_NAME = "doubtsense_prefs"
@@ -52,6 +103,10 @@ object AppPreferencesManager {
     private const val KEY_BATTERY_SAVER = "battery_saver_mode"
     private const val KEY_POWER_SAVER_WAKE = "power_saver_wake_mode"
     private const val KEY_WAKE_SENSITIVITY = "wake_sensitivity_level"
+    private const val KEY_SPEECH_DETECTION_SENSITIVITY = "speech_detection_sensitivity"
+    private const val KEY_AI_PERSONA_PRESET = "ai_persona_preset"
+    private const val KEY_CUSTOM_PERSONA_NAME = "custom_persona_name"
+    private const val KEY_CUSTOM_PERSONA_PROMPT = "custom_persona_prompt"
     private const val KEY_LOW_POWER_MODE = "low_power_listening_mode"
     private const val KEY_CLARIFICATION_MODE = "clarification_mode"
     private const val KEY_EXPLANATION_DEPTH = "explanation_depth"
@@ -64,13 +119,25 @@ object AppPreferencesManager {
     private const val KEY_AUTO_CLOUD_SYNC = "auto_cloud_sync_enabled"
     private const val KEY_WAKE_NICKNAME = "wake_nickname"
     private const val KEY_WAKE_NICKNAME_UPDATED_AT = "wake_nickname_updated_at"
+    private const val KEY_CUSTOM_TRIGGER_KEYWORDS = "custom_trigger_keywords_json"
+    private const val KEY_REQUIRE_WAKE_GREETING = "require_wake_greeting_prefix"
     private const val KEY_WAKE_WORD_ENABLED = "wake_word_enabled"
     private const val KEY_WAKE_AUTO_LAUNCH_VOICE = "wake_auto_launch_voice"
     private const val KEY_WAKE_SOUND_FEEDBACK = "wake_sound_feedback_enabled"
     private const val KEY_PREFERRED_VOICE_SECTION = "preferred_voice_section"
     private const val KEY_LOCK_SCREEN_ACCESS = "lock_screen_access_enabled"
+    private const val KEY_OPERATING_MODE = "operating_mode"
+    private const val KEY_CONVERSATION_SCOPE = "conversation_analysis_scope"
+    private const val KEY_CLASSROOM_CONSENT = "classroom_consent_granted"
+    private const val KEY_UNIVERSAL_CONSENT = "universal_consent_granted"
+    private const val KEY_ACTIVE_LISTENING_SESSION = "active_listening_session_mode"
 
     const val DEFAULT_WAKE_NICKNAME = "Hey DoubtSense"
+    const val MAX_CUSTOM_TRIGGER_KEYWORDS = 5
+    const val DEFAULT_SPEECH_SENSITIVITY = 0.60f
+    const val MIN_SPEECH_SENSITIVITY = 0.20f
+    const val MAX_SPEECH_SENSITIVITY = 1.00f
+    const val DEFAULT_CUSTOM_PERSONA_NAME = "My Custom Tutor"
     val SUGGESTED_WAKE_NICKNAMES = listOf("Hey DoubtSense", "Nova", "Jarvis", "Atlas", "Study Buddy")
     val EXPLANATION_DEPTH_OPTIONS = listOf("Concise", "Balanced", "In-Depth")
 
@@ -114,6 +181,18 @@ object AppPreferencesManager {
     private val _wakeSensitivity = MutableStateFlow(WakeSensitivityLevel.BALANCED)
     val wakeSensitivity: StateFlow<WakeSensitivityLevel> = _wakeSensitivity.asStateFlow()
 
+    private val _speechDetectionSensitivity = MutableStateFlow(DEFAULT_SPEECH_SENSITIVITY)
+    val speechDetectionSensitivity: StateFlow<Float> = _speechDetectionSensitivity.asStateFlow()
+
+    private val _aiPersona = MutableStateFlow(AiPersonaPreset.ACADEMIC_TUTOR)
+    val aiPersona: StateFlow<AiPersonaPreset> = _aiPersona.asStateFlow()
+
+    private val _customPersonaName = MutableStateFlow(DEFAULT_CUSTOM_PERSONA_NAME)
+    val customPersonaName: StateFlow<String> = _customPersonaName.asStateFlow()
+
+    private val _customPersonaPrompt = MutableStateFlow("")
+    val customPersonaPrompt: StateFlow<String> = _customPersonaPrompt.asStateFlow()
+
     private val _lowPowerMode = MutableStateFlow(false)
     val lowPowerMode: StateFlow<Boolean> = _lowPowerMode.asStateFlow()
 
@@ -150,6 +229,12 @@ object AppPreferencesManager {
     private val _wakeNicknameUpdatedAtMillis = MutableStateFlow(0L)
     val wakeNicknameUpdatedAtMillis: StateFlow<Long> = _wakeNicknameUpdatedAtMillis.asStateFlow()
 
+    private val _customTriggerKeywords = MutableStateFlow<List<String>>(emptyList())
+    val customTriggerKeywords: StateFlow<List<String>> = _customTriggerKeywords.asStateFlow()
+
+    private val _requireWakeGreetingPrefix = MutableStateFlow(false)
+    val requireWakeGreetingPrefix: StateFlow<Boolean> = _requireWakeGreetingPrefix.asStateFlow()
+
     private val _wakeWordEnabled = MutableStateFlow(false)
     val wakeWordEnabled: StateFlow<Boolean> = _wakeWordEnabled.asStateFlow()
 
@@ -164,6 +249,21 @@ object AppPreferencesManager {
 
     private val _lockScreenAccessEnabled = MutableStateFlow(true)
     val lockScreenAccessEnabled: StateFlow<Boolean> = _lockScreenAccessEnabled.asStateFlow()
+
+    private val _operatingMode = MutableStateFlow(OperatingMode.PERSONAL_LEARNING)
+    val operatingMode: StateFlow<OperatingMode> = _operatingMode.asStateFlow()
+
+    private val _conversationAnalysisScope = MutableStateFlow(ConversationAnalysisScope.OWN_SPEECH_ONLY)
+    val conversationAnalysisScope: StateFlow<ConversationAnalysisScope> = _conversationAnalysisScope.asStateFlow()
+
+    private val _classroomConsentGranted = MutableStateFlow(false)
+    val classroomConsentGranted: StateFlow<Boolean> = _classroomConsentGranted.asStateFlow()
+
+    private val _universalConsentGranted = MutableStateFlow(false)
+    val universalConsentGranted: StateFlow<Boolean> = _universalConsentGranted.asStateFlow()
+
+    private val _activeListeningSessionMode = MutableStateFlow(ActiveListeningSessionMode.NONE)
+    val activeListeningSessionMode: StateFlow<ActiveListeningSessionMode> = _activeListeningSessionMode.asStateFlow()
 
     @Volatile
     private var initialized = false
@@ -195,6 +295,17 @@ object AppPreferencesManager {
             ?: WakeSensitivityLevel.BALANCED.name
         _wakeSensitivity.value = runCatching { WakeSensitivityLevel.valueOf(sensitivityStr) }
             .getOrDefault(WakeSensitivityLevel.BALANCED)
+        _speechDetectionSensitivity.value = prefs.getFloat(
+            KEY_SPEECH_DETECTION_SENSITIVITY,
+            DEFAULT_SPEECH_SENSITIVITY
+        ).coerceIn(MIN_SPEECH_SENSITIVITY, MAX_SPEECH_SENSITIVITY)
+        val personaStr = prefs.getString(KEY_AI_PERSONA_PRESET, AiPersonaPreset.ACADEMIC_TUTOR.name)
+            ?: AiPersonaPreset.ACADEMIC_TUTOR.name
+        _aiPersona.value = runCatching { AiPersonaPreset.valueOf(personaStr) }
+            .getOrDefault(AiPersonaPreset.ACADEMIC_TUTOR)
+        _customPersonaName.value = prefs.getString(KEY_CUSTOM_PERSONA_NAME, DEFAULT_CUSTOM_PERSONA_NAME)
+            ?.trim()?.ifBlank { DEFAULT_CUSTOM_PERSONA_NAME } ?: DEFAULT_CUSTOM_PERSONA_NAME
+        _customPersonaPrompt.value = prefs.getString(KEY_CUSTOM_PERSONA_PROMPT, "")?.trim() ?: ""
         _lowPowerMode.value = prefs.getBoolean(KEY_LOW_POWER_MODE, false)
         val clarStr = prefs.getString(KEY_CLARIFICATION_MODE, "PRIVATE") ?: "PRIVATE"
         _clarificationMode.value = if (clarStr == "CONVERSATION") "CONVERSATION" else "PRIVATE"
@@ -213,6 +324,13 @@ object AppPreferencesManager {
             prefs.getString(KEY_WAKE_NICKNAME, DEFAULT_WAKE_NICKNAME) ?: DEFAULT_WAKE_NICKNAME
         ).ifBlank { DEFAULT_WAKE_NICKNAME }
         _wakeNicknameUpdatedAtMillis.value = prefs.getLong(KEY_WAKE_NICKNAME_UPDATED_AT, 0L)
+        val rawKeywordsJson = prefs.getString(KEY_CUSTOM_TRIGGER_KEYWORDS, null)
+        _customTriggerKeywords.value = if (!rawKeywordsJson.isNullOrBlank()) {
+            parseTriggerKeywordsJson(rawKeywordsJson)
+        } else {
+            emptyList()
+        }
+        _requireWakeGreetingPrefix.value = prefs.getBoolean(KEY_REQUIRE_WAKE_GREETING, false)
         _wakeWordEnabled.value = prefs.getBoolean(KEY_WAKE_WORD_ENABLED, false)
         _wakeWordAutoLaunchVoice.value = prefs.getBoolean(KEY_WAKE_AUTO_LAUNCH_VOICE, true)
         _wakeSoundFeedbackEnabled.value = prefs.getBoolean(KEY_WAKE_SOUND_FEEDBACK, true)
@@ -221,6 +339,20 @@ object AppPreferencesManager {
         _preferredVoiceSection.value = runCatching { VoiceTargetSection.valueOf(sectionStr) }
             .getOrDefault(VoiceTargetSection.LIVE_SENSE)
         _lockScreenAccessEnabled.value = prefs.getBoolean(KEY_LOCK_SCREEN_ACCESS, true)
+        val opModeStr = prefs.getString(KEY_OPERATING_MODE, OperatingMode.PERSONAL_LEARNING.name)
+            ?: OperatingMode.PERSONAL_LEARNING.name
+        _operatingMode.value = runCatching { OperatingMode.valueOf(opModeStr) }
+            .getOrDefault(OperatingMode.PERSONAL_LEARNING)
+        val scopeStr = prefs.getString(KEY_CONVERSATION_SCOPE, ConversationAnalysisScope.OWN_SPEECH_ONLY.name)
+            ?: ConversationAnalysisScope.OWN_SPEECH_ONLY.name
+        _conversationAnalysisScope.value = runCatching { ConversationAnalysisScope.valueOf(scopeStr) }
+            .getOrDefault(ConversationAnalysisScope.OWN_SPEECH_ONLY)
+        _classroomConsentGranted.value = prefs.getBoolean(KEY_CLASSROOM_CONSENT, false)
+        _universalConsentGranted.value = prefs.getBoolean(KEY_UNIVERSAL_CONSENT, false)
+        val activeSessionStr = prefs.getString(KEY_ACTIVE_LISTENING_SESSION, ActiveListeningSessionMode.NONE.name)
+            ?: ActiveListeningSessionMode.NONE.name
+        _activeListeningSessionMode.value = runCatching { ActiveListeningSessionMode.valueOf(activeSessionStr) }
+            .getOrDefault(ActiveListeningSessionMode.NONE)
 
         val tagsJson = prefs.getString(KEY_CUSTOM_TAGS, null)
         if (!tagsJson.isNullOrBlank()) {
@@ -302,6 +434,86 @@ object AppPreferencesManager {
         _wakeSensitivity.value = level
         context?.applicationContext?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             ?.edit()?.putString(KEY_WAKE_SENSITIVITY, level.name)?.apply()
+    }
+
+    fun setSpeechDetectionSensitivity(context: Context?, sensitivity: Float): Float {
+        val clamped = ((sensitivity.coerceIn(MIN_SPEECH_SENSITIVITY, MAX_SPEECH_SENSITIVITY) * 100f).toInt() / 100f)
+        _speechDetectionSensitivity.value = clamped
+        context?.applicationContext?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            ?.edit()?.putFloat(KEY_SPEECH_DETECTION_SENSITIVITY, clamped)?.apply()
+        return clamped
+    }
+
+    fun setSpeechSensitivityPreset(context: Context?, preset: SpeechSensitivityPreset) {
+        setSpeechDetectionSensitivity(context, preset.levelValue)
+    }
+
+    fun resolveSpeechSensitivityPreset(sensitivity: Float = _speechDetectionSensitivity.value): SpeechSensitivityPreset {
+        return when {
+            sensitivity <= 0.42f -> SpeechSensitivityPreset.FOCUSED
+            sensitivity >= 0.75f -> SpeechSensitivityPreset.HIGH
+            else -> SpeechSensitivityPreset.BALANCED
+        }
+    }
+
+    /**
+     * Maps speech detection sensitivity (0.20..1.00) to the live uncertainty highlight cutoff
+     * (0.62 at min sensitivity, 0.45 at default 0.60, 0.28 at max sensitivity 1.00).
+     */
+    fun doubtHighlightThreshold(sensitivity: Float = _speechDetectionSensitivity.value): Float {
+        val clamped = sensitivity.coerceIn(MIN_SPEECH_SENSITIVITY, MAX_SPEECH_SENSITIVITY)
+        val normalized = (clamped - MIN_SPEECH_SENSITIVITY) / (MAX_SPEECH_SENSITIVITY - MIN_SPEECH_SENSITIVITY)
+        return (0.62f - normalized * 0.34f).coerceIn(0.25f, 0.65f)
+    }
+
+    fun setAiPersona(context: Context?, persona: AiPersonaPreset) {
+        _aiPersona.value = persona
+        context?.applicationContext?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            ?.edit()?.putString(KEY_AI_PERSONA_PRESET, persona.name)?.apply()
+    }
+
+    fun isValidCustomPersonaInput(name: String, instructions: String): Boolean {
+        val cleanName = name.trim()
+        val cleanPrompt = instructions.trim()
+        return cleanName.length in 2..40 && cleanPrompt.length in 6..500
+    }
+
+    fun setCustomPersona(context: Context?, name: String, instructions: String): Boolean {
+        val cleanName = name.replace(Regex("\\s+"), " ").trim().take(40)
+        val cleanPrompt = instructions.trim().take(500)
+        if (cleanName.length < 2 || cleanPrompt.length < 6) return false
+        _customPersonaName.value = cleanName
+        _customPersonaPrompt.value = cleanPrompt
+        _aiPersona.value = AiPersonaPreset.CUSTOM
+        context?.applicationContext?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            ?.edit()
+            ?.putString(KEY_CUSTOM_PERSONA_NAME, cleanName)
+            ?.putString(KEY_CUSTOM_PERSONA_PROMPT, cleanPrompt)
+            ?.putString(KEY_AI_PERSONA_PRESET, AiPersonaPreset.CUSTOM.name)
+            ?.apply()
+        return true
+    }
+
+    fun activePersonaDisplayName(): String {
+        return if (_aiPersona.value == AiPersonaPreset.CUSTOM) {
+            _customPersonaName.value.ifBlank { AiPersonaPreset.CUSTOM.label }
+        } else {
+            _aiPersona.value.label
+        }
+    }
+
+    fun activePersonaInstruction(): String {
+        val preset = _aiPersona.value
+        if (preset == AiPersonaPreset.CUSTOM) {
+            val customName = _customPersonaName.value.ifBlank { DEFAULT_CUSTOM_PERSONA_NAME }
+            val customPrompt = _customPersonaPrompt.value.trim()
+            return if (customPrompt.isNotBlank()) {
+                "Adopt the user's custom AI persona \"$customName\": $customPrompt"
+            } else {
+                AiPersonaPreset.ACADEMIC_TUTOR.systemInstruction
+            }
+        }
+        return preset.systemInstruction
     }
 
     fun setLowPowerMode(context: Context?, enabled: Boolean) {
@@ -414,6 +626,88 @@ object AppPreferencesManager {
         return clean
     }
 
+    fun addCustomTriggerKeyword(context: Context?, rawKeyword: String): Boolean {
+        val clean = WakeWordDetector.sanitizeNickname(rawKeyword)
+        if (!isValidWakeNicknameInput(clean)) return false
+        if (clean.equals(_wakeNickname.value, ignoreCase = true)) return false
+        val current = _customTriggerKeywords.value
+        if (current.any { it.equals(clean, ignoreCase = true) }) return false
+        if (current.size >= MAX_CUSTOM_TRIGGER_KEYWORDS) return false
+        val updated = current + clean
+        setCustomTriggerKeywords(context, updated)
+        return true
+    }
+
+    fun removeCustomTriggerKeyword(context: Context?, keyword: String) {
+        val updated = _customTriggerKeywords.value.filterNot { it.equals(keyword, ignoreCase = true) }
+        setCustomTriggerKeywords(context, updated)
+    }
+
+    fun setCustomTriggerKeywords(context: Context?, keywords: List<String>) {
+        val sanitized = keywords.map { WakeWordDetector.sanitizeNickname(it) }
+            .filter { isValidWakeNicknameInput(it) && !it.equals(_wakeNickname.value, ignoreCase = true) }
+            .distinctBy { it.lowercase() }
+            .take(MAX_CUSTOM_TRIGGER_KEYWORDS)
+        _customTriggerKeywords.value = sanitized
+        val json = JSONArray().apply {
+            sanitized.forEach { put(it) }
+        }.toString()
+        context?.applicationContext?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            ?.edit()?.putString(KEY_CUSTOM_TRIGGER_KEYWORDS, json)?.apply()
+    }
+
+    fun setRequireWakeGreetingPrefix(context: Context?, required: Boolean) {
+        _requireWakeGreetingPrefix.value = required
+        context?.applicationContext?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            ?.edit()?.putBoolean(KEY_REQUIRE_WAKE_GREETING, required)?.apply()
+    }
+
+    fun resetWakeTriggerSettings(context: Context?) {
+        setWakeNickname(context, DEFAULT_WAKE_NICKNAME)
+        setCustomTriggerKeywords(context, emptyList())
+        setRequireWakeGreetingPrefix(context, false)
+    }
+
+    fun detectConfiguredWake(
+        transcript: String,
+        sensitivity: WakeSensitivityLevel = WakeSensitivityLevel.HIGH
+    ): WakeWordMatch {
+        return WakeWordDetector.detectWakeNickname(
+            transcript = transcript,
+            configuredNickname = _wakeNickname.value,
+            sensitivity = sensitivity,
+            alternateKeywords = _customTriggerKeywords.value,
+            requireGreetingPrefix = _requireWakeGreetingPrefix.value
+        )
+    }
+
+    fun detectConfiguredWakeInCandidates(
+        candidates: List<String>,
+        sensitivity: WakeSensitivityLevel = WakeSensitivityLevel.HIGH
+    ): WakeWordMatch? {
+        return WakeWordDetector.detectInCandidates(
+            candidates = candidates,
+            configuredNickname = _wakeNickname.value,
+            sensitivity = sensitivity,
+            alternateKeywords = _customTriggerKeywords.value,
+            requireGreetingPrefix = _requireWakeGreetingPrefix.value
+        )
+    }
+
+    private fun parseTriggerKeywordsJson(raw: String): List<String> {
+        return try {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val value = WakeWordDetector.sanitizeNickname(arr.optString(i))
+                    if (isValidWakeNicknameInput(value)) add(value)
+                }
+            }.distinctBy { it.lowercase() }.take(MAX_CUSTOM_TRIGGER_KEYWORDS)
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
     /**
      * Applies synced Firebase UserProfile preferences when the cloud record is newer than
      * any local edit (or when the user has not yet customized their nickname locally).
@@ -484,6 +778,36 @@ object AppPreferencesManager {
         _lockScreenAccessEnabled.value = enabled
         context?.applicationContext?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             ?.edit()?.putBoolean(KEY_LOCK_SCREEN_ACCESS, enabled)?.apply()
+    }
+
+    fun setOperatingMode(context: Context?, mode: OperatingMode) {
+        _operatingMode.value = mode
+        context?.applicationContext?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            ?.edit()?.putString(KEY_OPERATING_MODE, mode.name)?.apply()
+    }
+
+    fun setConversationAnalysisScope(context: Context?, scope: ConversationAnalysisScope) {
+        _conversationAnalysisScope.value = scope
+        context?.applicationContext?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            ?.edit()?.putString(KEY_CONVERSATION_SCOPE, scope.name)?.apply()
+    }
+
+    fun setClassroomConsentGranted(context: Context?, granted: Boolean) {
+        _classroomConsentGranted.value = granted
+        context?.applicationContext?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            ?.edit()?.putBoolean(KEY_CLASSROOM_CONSENT, granted)?.apply()
+    }
+
+    fun setUniversalConsentGranted(context: Context?, granted: Boolean) {
+        _universalConsentGranted.value = granted
+        context?.applicationContext?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            ?.edit()?.putBoolean(KEY_UNIVERSAL_CONSENT, granted)?.apply()
+    }
+
+    fun setActiveListeningSessionMode(context: Context?, mode: ActiveListeningSessionMode) {
+        _activeListeningSessionMode.value = mode
+        context?.applicationContext?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            ?.edit()?.putString(KEY_ACTIVE_LISTENING_SESSION, mode.name)?.apply()
     }
 
     private fun parseTagsJson(raw: String): List<String> {

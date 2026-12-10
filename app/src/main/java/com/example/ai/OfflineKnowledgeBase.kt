@@ -2,6 +2,7 @@ package com.example.ai
 
 import android.util.Log
 import com.example.data.model.VerificationSource
+import com.example.util.AppPreferencesManager
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
@@ -33,40 +34,219 @@ object OfflineKnowledgeBase {
             .build()
     }
 
+    private val nonDoubtSocialPhrases = listOf(
+        "grab coffee", "grab lunch", "see you later", "good morning",
+        "good night", "thank you", "thanks everyone", "sounds good",
+        "let's take a break", "hello everyone", "how are you", "what's up"
+    )
+
+    private val technicalAcademicKeywords = listOf(
+        // Computer Science, AI & Software Engineering
+        "algorithm", "algorithms", "data structure", "binary", "hash", "hashmap", "hashtable",
+        "tree", "graph", "sort", "quicksort", "merge sort", "recursion", "recursive",
+        "complexity", "big o", "o(n", "database", "sql", "nosql", "query", "index",
+        "transaction", "acid", "concurrency", "thread", "coroutine", "mutex", "deadlock",
+        "async", "api", "rest", "graphql", "http", "https", "tcp", "udp", "ip", "dns",
+        "tls", "ssl", "network", "networking", "packet", "socket", "docker", "kubernetes",
+        "cloud", "server", "backend", "frontend", "compiler", "interpreter", "memory",
+        "heap", "stack", "pointer", "garbage collection", "cache", "cpu", "gpu", "kernel",
+        "operating system", "linux", "android", "kotlin", "java", "python", "javascript",
+        "typescript", "c++", "rust", "react", "compose", "viewmodel", "room", "firebase",
+        "firestore", "machine learning", "neural", "deep learning", "random forest",
+        "decision tree", "bagging", "gradient descent", "backpropagation", "loss function",
+        "transformer", "attention", "llm", "regression", "classification", "overfitting",
+        "ensemble", "voting", "cryptography", "encryption", "rsa", "aes", "blockchain",
+        "distributed system", "consensus", "raft", "paxos", "microservice", "design pattern",
+        "polymorphism", "inheritance", "interface", "syntax", "runtime", "latency",
+        "throughput", "bandwidth", "debug", "exception", "stack trace", "architecture",
+        "protocol", "hashing", "encryption", "token", "oauth", "jwt", "git", "branch",
+        "devops", "ci/cd", "virtualization", "container", "shader", "rendering",
+        // Mathematics & Statistics
+        "bayes", "theorem", "conditional probability", "posterior", "prior", "likelihood",
+        "calculus", "derivative", "integral", "matrix", "eigenvalue", "eigenvector",
+        "vector", "linear algebra", "equation", "formula", "proof", "derive",
+        "statistics", "variance", "standard deviation", "distribution", "hypothesis",
+        "logarithm", "exponential", "polynomial", "trigonometry", "geometry", "topology",
+        // Physics & Electrical Engineering
+        "thermodynamics", "entropy", "enthalpy", "quantum", "relativity", "gravity",
+        "force", "momentum", "velocity", "acceleration", "friction", "voltage",
+        "current", "resistance", "ohm", "capacitor", "inductor", "circuit", "transistor",
+        "semiconductor", "optics", "wave", "frequency", "wavelength", "photon",
+        "warm air", "convection", "buoyancy", "heat transfer", "electromagnetic",
+        "kinematics", "kinetic", "potential energy", "nuclear", "fusion", "fission",
+        // Chemistry & Biology & Medicine
+        "chemistry", "molecule", "atom", "electron", "proton", "neutron", "orbital",
+        "covalent", "ionic", "equilibrium", "le chatelier", "reaction", "acid", "base",
+        "stoichiometry", "oxidation", "reduction", "catalyst", "periodic table",
+        "biology", "cell", "cellular", "mitochondria", "atp", "synthase",
+        "proton gradient", "chemiosmosis", "photosynthesis", "chloroplast", "calvin cycle",
+        "osmosis", "semipermeable", "tonicity", "diffusion", "dna", "rna", "protein",
+        "enzyme", "gene", "genetics", "mutation", "mitosis", "meiosis", "evolution",
+        "neuron", "synapse", "metabolism", "immune", "antibody", "vaccine",
+        // Economics & Formal Systems
+        "economics", "inflation", "gdp", "monetary", "macroeconomics", "microeconomics",
+        "supply and demand", "elasticity", "amortization", "differential", "simulation",
+        "parameter", "coefficient", "variable", "function", "computer system",
+        "file system", "solar system", "nervous system", "immune system"
+    ).map { it.lowercase() }
+
+    private val privatePersonalKeywords = listOf(
+        // Personal relationships & family/social drama
+        "boyfriend", "girlfriend", "husband", "wife", "spouse", "partner", "crush",
+        "dating", "break up", "broke up", "divorce", "wedding", "anniversary",
+        "texted me", "text back", "replied to my text", "reply to my text", "text message",
+        "my text", "ghosted", "mad at me", "angry with me", "gossip", "rumor", "between us",
+        "don't tell anyone", "keep this private", "private matter", "personal problem",
+        "family drama", "in-laws", "mom", "dad", "sister", "brother", "aunt", "uncle",
+        "cousin", "roommate", "ex-girlfriend", "ex-boyfriend",
+        // Household chores, daily errands, meals, clothes, lost belongings
+        "for dinner", "for lunch", "for breakfast", "eat tonight", "order for dinner",
+        "groceries", "grocery", "shopping list", "laundry", "wash the dishes", "do the dishes",
+        "take out the trash", "landlord", "split the rent", "owe rent", "utilities bill",
+        "my wallet", "my keys", "car keys", "house keys", "phone charger",
+        "did we park", "where did i park", "haircut", "what should i wear", "outfit",
+        "pick up the kids", "pick me up", "movie tonight", "party tonight",
+        "weekend plans", "vacation", "birthday gift", "birthday party",
+        // Private personal finances & credentials (non-technical personal queries)
+        "my bank account", "my pin", "pin number", "credit card bill", "my salary",
+        "my paycheck", "my password", "wifi password",
+        // Direct interpersonal questions
+        "why didn't you", "why did you tell", "did she say", "did he say",
+        "did he call", "did she call", "call me back", "are you coming",
+        "where are you", "what are you doing", "when are we leaving",
+        "how was your day", "did you eat", "how was your weekend"
+    )
+
+    private val technicalKeywordRegexes: List<Regex> by lazy {
+        technicalAcademicKeywords.map { keyword ->
+            if (keyword.length <= 5 && keyword.all { it.isLetterOrDigit() || it == '+' || it == '#' }) {
+                Regex("""(?<![a-z0-9])${Regex.escape(keyword)}(?![a-z0-9])""")
+            } else {
+                Regex(Regex.escape(keyword))
+            }
+        }
+    }
+
+    private val conceptualDoubtVerbs = listOf(
+        "explain ", "define ", "derive ", "prove ", "calculate ",
+        "difference between ", "compare ", "versus ", "mechanism of ",
+        "working principle", "how does ", "why does ", "what is the role of "
+    )
+
     /**
-     * Determines whether an utterance is an actual question, confusion, or learning prompt
-     * rather than casual chit-chat.
+     * Returns true when an utterance appears to be part of a private, personal, domestic,
+     * or interpersonal conversation rather than a technical/academic topic.
+     */
+    fun isPrivateOrPersonalConversation(
+        segment: String,
+        surroundingContext: List<String> = emptyList()
+    ): Boolean {
+        val lower = segment.trim().lowercase()
+        if (lower.isBlank()) return false
+
+        val hasPrivateCue = privatePersonalKeywords.any { lower.contains(it) }
+        val hasDirectTechCue = isTechnicalOrAcademicDoubt(segment, surroundingContext)
+        if (hasPrivateCue && !hasDirectTechCue) {
+            return true
+        }
+
+        // Catch personal conversational pronouns & interpersonal actions without technical context
+        val personalPronounQuestion = Regex(
+            """\b(?:why\s+did(?:n't| not)\s+[a-z]+\s+(?:reply|text|call|answer|show\s+up|come|tell)|why\s+did(?:n't| not)\s+(?:he|she|they|you)|what\s+did\s+(?:he|she|you)|where\s+did\s+(?:i|we|you)\s+(?:put|leave|park)|should\s+(?:i|we)\s+(?:text|call|invite|break\s+up|apologize|wear|eat|order))\b"""
+        )
+        if (personalPronounQuestion.containsMatchIn(lower) && !hasDirectTechCue) {
+            return true
+        }
+        val multilingual = LanguageUnderstandingService.analyzeLanguageAndSignals(segment)
+        return multilingual.hasLocalizedPrivateChatterCue && !hasDirectTechCue
+    }
+
+    /**
+     * Returns true when the current utterance or its immediate dialogue context touches
+     * technical, STEM, engineering, coding, scientific, or academic subject matter.
+     */
+    fun isTechnicalOrAcademicDoubt(
+        segment: String,
+        surroundingContext: List<String> = emptyList()
+    ): Boolean {
+        val combined = (surroundingContext.takeLast(3) + segment)
+            .joinToString(" ")
+            .lowercase()
+        return technicalKeywordRegexes.any { regex -> regex.containsMatchIn(combined) }
+    }
+
+    /**
+     * Determines whether an utterance is an actual technical/academic question, confusion,
+     * or learning prompt rather than casual chit-chat or private conversation.
      */
     fun isLikelyDoubtOrQuestion(
         segment: String,
-        forceTreatAsDoubt: Boolean = false
+        forceTreatAsDoubt: Boolean = false,
+        surroundingContext: List<String> = emptyList(),
+        speechSensitivity: Float = AppPreferencesManager.speechDetectionSensitivity.value
     ): Boolean {
         val lower = segment.trim().lowercase()
         if (lower.length < 3) return false
         if (forceTreatAsDoubt) return true
 
         // Ignore obvious social/scheduling remarks with no academic/conceptual cue
-        val nonDoubtSocialPhrases = listOf(
-            "grab coffee", "grab lunch", "see you later", "good morning",
-            "good night", "thank you", "thanks everyone", "sounds good",
-            "let's take a break", "hello everyone"
-        )
         if (nonDoubtSocialPhrases.any { lower.contains(it) } && !lower.contains("?")) {
             return false
         }
 
-        if (lower.endsWith("?")) return true
+        // Do NOT flag private/personal conversation doubts during passive ambient listening
+        if (isPrivateOrPersonalConversation(segment, surroundingContext)) {
+            return false
+        }
 
-        val questionSignals = listOf(
-            "why", "how", "what", "when", "where", "which", "who",
+        val multilingual = LanguageUnderstandingService.analyzeLanguageAndSignals(segment)
+        val hasTechTopic = isTechnicalOrAcademicDoubt(segment, surroundingContext)
+        val hasMultilingualTechDoubt = multilingual.hasAnyDoubtCue &&
+            (multilingual.preservedTechnicalTerms.isNotEmpty() || hasTechTopic)
+
+        val strongCues = listOf(
             "confused", "don't understand", "do not understand", "dont understand",
             "explain", "tell me about", "define", "meaning of", "difference between",
-            "compare", "versus", "vs ", "work together", "mean", "clarify",
-            "not sure", "lost here", "doesn't make sense", "does not make sense",
-            "can you", "could you", "derive", "calculate", "solve", "prove",
-            "example of", "why does", "how does", "how do", "what is", "what are"
+            "clarify", "not sure", "lost here", "doesn't make sense", "does not make sense",
+            "derive", "calculate", "solve", "prove", "why does", "how does", "how do",
+            "what is", "what are"
         )
-        return questionSignals.any { lower.contains(it) }
+        val moderateCues = listOf(
+            "why", "how", "what", "when", "where", "which", "who",
+            "compare", "versus", "vs ", "work together", "mean",
+            "can you", "could you", "example of"
+        )
+        val sensitiveHesitationCues = listOf(
+            "not totally clear", "kind of lost", "a bit confused", "still fuzzy",
+            "stuck on", "makes sense", "unsure", "remind me", "hard to follow",
+            "wonder", "wondering", "wait", "maybe", "difference"
+        )
+
+        val hasQuestionOrConfusionCue = when {
+            speechSensitivity <= 0.42f -> {
+                hasMultilingualTechDoubt || lower.endsWith("?") || strongCues.any { lower.contains(it) }
+            }
+            speechSensitivity >= 0.75f -> {
+                hasMultilingualTechDoubt || lower.endsWith("?") ||
+                    strongCues.any { lower.contains(it) } ||
+                    moderateCues.any { lower.contains(it) } ||
+                    (hasTechTopic && sensitiveHesitationCues.any { lower.contains(it) })
+            }
+            else -> {
+                hasMultilingualTechDoubt || lower.endsWith("?") ||
+                    strongCues.any { lower.contains(it) } ||
+                    moderateCues.any { lower.contains(it) }
+            }
+        }
+
+        if (!hasQuestionOrConfusionCue) return false
+
+        // Prioritize technical, scientific, engineering, and conceptual/academic doubts;
+        // ignore ungrounded everyday chatter unless it explicitly asks a conceptual explanation.
+        if (hasMultilingualTechDoubt || hasTechTopic) {
+            return true
+        }
+        return conceptualDoubtVerbs.any { lower.contains(it) }
     }
 
     /**

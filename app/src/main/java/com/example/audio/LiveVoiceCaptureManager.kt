@@ -68,6 +68,14 @@ class LiveVoiceCaptureManager(
     @Volatile
     private var autoStopSilenceEnabled: Boolean = true
 
+    @Volatile
+    private var wakeFollowUpWindow: Boolean = false
+
+    @Volatile
+    private var wakeTimeoutRetried: Boolean = false
+
+    private var delayedStartRunnable: Runnable? = null
+
     enum class CaptureMode(val displayLabel: String) {
         SPEECH_RECOGNIZER("Live Speech-to-Text"),
         AUDIO_RECORD_WAV("Direct Mic Audio (WAV)")
@@ -84,7 +92,8 @@ class LiveVoiceCaptureManager(
 
     fun startCapture(
         preferDirectAudio: Boolean = false,
-        autoStopOnSilence: Boolean = true
+        autoStopOnSilence: Boolean = true,
+        forWakeFollowUp: Boolean = false
     ) {
         if (!hasRecordAudioPermission()) {
             listener.onCaptureError("Microphone permission is required to capture live audio.")
@@ -94,12 +103,26 @@ class LiveVoiceCaptureManager(
         stopAllInternal()
         isCapturing = true
         autoStopSilenceEnabled = autoStopOnSilence
+        wakeFollowUpWindow = forWakeFollowUp
+        wakeTimeoutRetried = false
 
-        val recognizerAvailable = SpeechRecognizer.isRecognitionAvailable(appContext)
-        if (!preferDirectAudio && recognizerAvailable) {
-            startSpeechRecognizerCapture()
+        val launchBlock = Runnable {
+            delayedStartRunnable = null
+            if (!isCapturing) return@Runnable
+            val recognizerAvailable = SpeechRecognizer.isRecognitionAvailable(appContext)
+            if (!preferDirectAudio && recognizerAvailable) {
+                startSpeechRecognizerCapture()
+            } else {
+                startDirectAudioRecordCapture()
+            }
+        }
+
+        // Allow brief clearance after wake earcon chime / prior recognizer teardown
+        if (forWakeFollowUp) {
+            delayedStartRunnable = launchBlock
+            mainHandler.postDelayed(launchBlock, 220L)
         } else {
-            startDirectAudioRecordCapture()
+            launchBlock.run()
         }
     }
 
@@ -181,11 +204,33 @@ class LiveVoiceCaptureManager(
                                     stopSpeechRecognizerOnly()
                                     startDirectAudioRecordCapture()
                                 }
+                                SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> {
+                                    Log.w(TAG, "SpeechRecognizer busy during wake handoff; retrying shortly")
+                                    stopSpeechRecognizerOnly()
+                                    val retryRunnable = Runnable {
+                                        delayedStartRunnable = null
+                                        if (isCapturing) startSpeechRecognizerCapture()
+                                    }
+                                    delayedStartRunnable = retryRunnable
+                                    mainHandler.postDelayed(retryRunnable, 220L)
+                                }
                                 SpeechRecognizer.ERROR_NO_MATCH,
                                 SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
-                                    isCapturing = false
-                                    stopAllInternal()
-                                    listener.onCaptureError("No speech detected. Tap the microphone and speak clearly.")
+                                    if (wakeFollowUpWindow && !wakeTimeoutRetried) {
+                                        wakeTimeoutRetried = true
+                                        Log.d(TAG, "Wake follow-up silent timeout; extending listening window once")
+                                        stopSpeechRecognizerOnly()
+                                        val retryRunnable = Runnable {
+                                            delayedStartRunnable = null
+                                            if (isCapturing) startSpeechRecognizerCapture()
+                                        }
+                                        delayedStartRunnable = retryRunnable
+                                        mainHandler.postDelayed(retryRunnable, 150L)
+                                    } else {
+                                        isCapturing = false
+                                        stopAllInternal()
+                                        listener.onCaptureError("No speech detected. Call your nickname or tap the microphone to try again.")
+                                    }
                                 }
                                 else -> {
                                     isCapturing = false
@@ -231,14 +276,18 @@ class LiveVoiceCaptureManager(
                 }
 
                 val sttLocaleTag = com.example.util.AppPreferencesManager.sttLanguageTag.value
+                val completeSilenceMs = if (wakeFollowUpWindow) 3_200L else 1_800L
+                val possibleSilenceMs = if (wakeFollowUpWindow) 2_400L else 1_500L
+                val minInputLengthMs = if (wakeFollowUpWindow) 4_500L else 1_500L
                 val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE, sttLocaleTag.ifBlank { Locale.getDefault().toLanguageTag() })
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, sttLocaleTag.ifBlank { Locale.getDefault().toLanguageTag() })
                     putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                     putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
-                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1_800L)
-                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1_500L)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, completeSilenceMs)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, possibleSilenceMs)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, minInputLengthMs)
                 }
                 speechRecognizer?.startListening(intent)
                 listener.onCaptureStarted(CaptureMode.SPEECH_RECOGNIZER.displayLabel)
@@ -423,6 +472,8 @@ class LiveVoiceCaptureManager(
     }
 
     private fun stopAllInternal() {
+        delayedStartRunnable?.let { mainHandler.removeCallbacks(it) }
+        delayedStartRunnable = null
         timerJob?.cancel()
         timerJob = null
         audioRecordJob?.cancel()

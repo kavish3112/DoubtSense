@@ -3,7 +3,6 @@ package com.example.ui.screens
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import android.widget.Toast
@@ -30,10 +29,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.AutoDelete
 import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.BatterySaver
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.CloudOff
@@ -60,8 +61,10 @@ import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Speed
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.TableChart
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Verified
 import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.Button
@@ -72,9 +75,14 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.InputChip
+import androidx.compose.material3.InputChipDefaults
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -86,6 +94,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -116,6 +125,8 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
+import com.example.audio.LiveVoiceCaptureManager
+import com.example.audio.VoiceCaptureListener
 import com.example.audio.WakeSoundCue
 import com.example.audio.WakeSoundEffectPlayer
 import com.example.data.local.OfflineResponseCache
@@ -124,19 +135,24 @@ import com.example.data.remote.CloudSyncRepository
 import com.example.data.remote.CloudSyncUiState
 import com.example.data.remote.GoogleAuthHelper
 import com.example.data.remote.GoogleSignInOutcome
+import com.example.ai.OperatingModeController
+import com.example.service.ListeningState
 import com.example.service.ListeningStateManager
+import com.example.ui.components.OperatingModeSelectorCard
 import com.example.ui.theme.AmberWarning
 import com.example.ui.theme.ElectricCyan
 import com.example.ui.theme.EmeraldSuccess
 import com.example.ui.theme.NeonViolet
 import com.example.ui.theme.RoseError
 import com.example.ui.theme.Slate950
+import com.example.util.AiPersonaPreset
 import com.example.util.AppPreferencesManager
 import com.example.util.BatteryMonitor
 import com.example.util.DocumentExportHelper
 import com.example.util.ExportDocumentFormat
 import com.example.util.ExportReminderManager
 import com.example.util.ListeningCaptureMode
+import com.example.util.SpeechSensitivityPreset
 import com.example.util.ThemeMode
 import com.example.util.VoiceTargetSection
 import com.example.util.WakeSensitivityLevel
@@ -176,11 +192,17 @@ fun SettingsScreen(
     val batterySaverMode by AppPreferencesManager.batterySaverMode.collectAsState()
     val powerSaverMode by AppPreferencesManager.powerSaverMode.collectAsState()
     val wakeSensitivity by AppPreferencesManager.wakeSensitivity.collectAsState()
+    val speechDetectionSensitivity by AppPreferencesManager.speechDetectionSensitivity.collectAsState()
+    val aiPersona by AppPreferencesManager.aiPersona.collectAsState()
+    val customPersonaName by AppPreferencesManager.customPersonaName.collectAsState()
+    val customPersonaPrompt by AppPreferencesManager.customPersonaPrompt.collectAsState()
     val offlineMode by AppPreferencesManager.offlineMode.collectAsState()
     val autoCleanup30Days by AppPreferencesManager.autoCleanup30Days.collectAsState()
     val lastCloudSyncTimestamp by AppPreferencesManager.lastCloudSyncTimestamp.collectAsState()
     val autoCloudSyncEnabled by AppPreferencesManager.autoCloudSyncEnabled.collectAsState()
     val wakeNickname by AppPreferencesManager.wakeNickname.collectAsState()
+    val customTriggerKeywords by AppPreferencesManager.customTriggerKeywords.collectAsState()
+    val requireWakeGreetingPrefix by AppPreferencesManager.requireWakeGreetingPrefix.collectAsState()
     val wakeWordEnabled by AppPreferencesManager.wakeWordEnabled.collectAsState()
     val wakeAutoLaunchVoice by AppPreferencesManager.wakeWordAutoLaunchVoice.collectAsState()
     val wakeSoundEnabled by AppPreferencesManager.wakeSoundFeedbackEnabled.collectAsState()
@@ -191,6 +213,11 @@ fun SettingsScreen(
     val cloudSyncManagerState by CloudSyncManager.syncState.collectAsState()
     val userProfile by CloudSyncManager.userProfile.collectAsStateWithLifecycle()
     val profileSyncStatus by CloudSyncManager.profileSyncStatus.collectAsStateWithLifecycle()
+    val operatingMode by OperatingModeController.activeMode.collectAsState()
+    val conversationScope by OperatingModeController.conversationScope.collectAsState()
+    val universalConsentGranted by OperatingModeController.universalConsentGranted.collectAsState()
+    val classroomConsentGranted by OperatingModeController.classroomConsentGranted.collectAsState()
+    val listeningState by ListeningStateManager.listeningState.collectAsState()
 
     var nicknameDraft by remember { mutableStateOf(wakeNickname) }
     var lastObservedWakeNickname by remember { mutableStateOf(wakeNickname) }
@@ -200,9 +227,29 @@ fun SettingsScreen(
             nicknameDraft = wakeNickname
         }
     }
+    var customAliasDraft by remember { mutableStateOf("") }
+    var customAliasError by remember { mutableStateOf<String?>(null) }
+    var customPersonaNameDraft by remember { mutableStateOf(customPersonaName) }
+    var customPersonaPromptDraft by remember { mutableStateOf(customPersonaPrompt) }
+    var lastObservedCustomName by remember { mutableStateOf(customPersonaName) }
+    var lastObservedCustomPrompt by remember { mutableStateOf(customPersonaPrompt) }
+    LaunchedEffect(customPersonaName, customPersonaPrompt) {
+        if (customPersonaName != lastObservedCustomName) {
+            lastObservedCustomName = customPersonaName
+            customPersonaNameDraft = customPersonaName
+        }
+        if (customPersonaPrompt != lastObservedCustomPrompt) {
+            lastObservedCustomPrompt = customPersonaPrompt
+            customPersonaPromptDraft = customPersonaPrompt
+        }
+    }
+    var personaFeedbackMessage by remember { mutableStateOf<String?>(null) }
+    var personaErrorMessage by remember { mutableStateOf<String?>(null) }
     var wakeFeedbackMessage by remember { mutableStateOf<String?>(null) }
     var nicknameErrorMessage by remember { mutableStateOf<String?>(null) }
     var isSavingNickname by remember { mutableStateOf(false) }
+    var isRecordingNickname by remember { mutableStateOf(false) }
+    var isTranscribingNickname by remember { mutableStateOf(false) }
 
     val exportRemindersEnabled by ExportReminderManager.remindersEnabled.collectAsState()
     val exportIntervalDays by ExportReminderManager.intervalDays.collectAsState()
@@ -385,6 +432,113 @@ fun SettingsScreen(
                     ?: "Saved locally, but Firebase profile sync failed."
             }
             isSavingNickname = false
+        }
+    }
+
+    fun normalizeSpokenNickname(spoken: String): String {
+        val stripped = spoken.trim()
+            .replace(
+                Regex(
+                    "^(?:set(?: the)? nickname to|my nickname is|call it|name it|rename(?: it)? to)\\s+",
+                    RegexOption.IGNORE_CASE
+                ),
+                ""
+            )
+            .trim(' ', '.', ',', '!', '?')
+        return WakeWordDetector.sanitizeNickname(stripped)
+    }
+
+    val nicknameCaptureListener = remember(context) {
+        object : VoiceCaptureListener {
+            override fun onCaptureStarted(modeLabel: String) {
+                isRecordingNickname = true
+                isTranscribingNickname = false
+                nicknameErrorMessage = null
+            }
+
+            override fun onAudioLevelChanged(level: Float) {}
+
+            override fun onPartialTranscript(text: String) {
+                val preview = normalizeSpokenNickname(text)
+                if (preview.isNotBlank()) {
+                    nicknameDraft = preview.take(32)
+                }
+            }
+
+            override fun onElapsedSecondsChanged(seconds: Int) {}
+
+            override fun onFinalTranscriptReady(transcript: String) {
+                isRecordingNickname = false
+                isTranscribingNickname = false
+                val candidate = normalizeSpokenNickname(transcript)
+                if (AppPreferencesManager.isValidWakeNicknameInput(candidate)) {
+                    nicknameDraft = candidate
+                    saveAndActivateNickname(candidate)
+                } else {
+                    nicknameErrorMessage = context.getString(R.string.wake_nickname_validation_error)
+                    ListeningStateManager.resumeWakeStandbyIfIdle(context)
+                }
+            }
+
+            override fun onWavAudioReady(wavBytes: ByteArray) {
+                isRecordingNickname = false
+                isTranscribingNickname = true
+                coroutineScope.launch {
+                    try {
+                        val transcript = withContext(Dispatchers.IO) {
+                            ListeningStateManager.transcribeVoiceSnippet(wavBytes)
+                        }
+                        val candidate = normalizeSpokenNickname(transcript)
+                        if (AppPreferencesManager.isValidWakeNicknameInput(candidate)) {
+                            nicknameDraft = candidate
+                            saveAndActivateNickname(candidate)
+                        } else {
+                            nicknameErrorMessage = context.getString(R.string.wake_nickname_validation_error)
+                            ListeningStateManager.resumeWakeStandbyIfIdle(context)
+                        }
+                    } catch (e: Exception) {
+                        nicknameErrorMessage = e.localizedMessage
+                            ?: context.getString(R.string.wake_nickname_validation_error)
+                        ListeningStateManager.resumeWakeStandbyIfIdle(context)
+                    } finally {
+                        isTranscribingNickname = false
+                    }
+                }
+            }
+
+            override fun onCaptureError(message: String) {
+                isRecordingNickname = false
+                isTranscribingNickname = false
+                nicknameErrorMessage = message
+                ListeningStateManager.resumeWakeStandbyIfIdle(context)
+            }
+        }
+    }
+
+    val nicknameVoiceCaptureManager = remember(context) {
+        LiveVoiceCaptureManager(context, nicknameCaptureListener)
+    }
+    DisposableEffect(nicknameVoiceCaptureManager) {
+        onDispose { nicknameVoiceCaptureManager.release() }
+    }
+
+    fun startSpokenNicknameCapture() {
+        if (ListeningStateManager.listeningState.value == ListeningState.LISTENING) {
+            ListeningStateManager.pauseListening(context)
+        } else if (ListeningStateManager.wakeStandbyActive.value) {
+            ListeningStateManager.pauseWakeServiceForMicHandoff(context)
+        }
+        nicknameErrorMessage = null
+        nicknameVoiceCaptureManager.startCapture(preferDirectAudio = false, autoStopOnSilence = true)
+    }
+
+    val speakNicknamePermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            startSpokenNicknameCapture()
+        } else {
+            nicknameErrorMessage = "Microphone permission is required to speak a nickname."
         }
     }
 
@@ -656,6 +810,7 @@ fun SettingsScreen(
                     } else {
                         FilledTonalButton(
                             onClick = {
+                                nicknameErrorMessage = null
                                 coroutineScope.launch {
                                     isSavingNickname = true
                                     val result = CloudSyncManager.saveUserProfileNickname(
@@ -691,6 +846,22 @@ fun SettingsScreen(
                     }
                 }
             }
+        }
+
+        // DoubtSense 2.0 Operating Mode & Participant Consent Controls
+        item {
+            OperatingModeSelectorCard(
+                activeMode = operatingMode,
+                conversationScope = conversationScope,
+                universalConsentGranted = universalConsentGranted,
+                classroomConsentGranted = classroomConsentGranted,
+                isMicListening = listeningState == ListeningState.LISTENING ||
+                    listeningState == ListeningState.PROCESSING,
+                onSelectMode = { mode -> ListeningStateManager.selectOperatingMode(context, mode) },
+                onSelectConversationScope = { scope -> ListeningStateManager.selectConversationScope(context, scope) },
+                onToggleUniversalConsent = { granted -> ListeningStateManager.setUniversalConsentGranted(context, granted) },
+                onToggleClassroomConsent = { granted -> ListeningStateManager.setClassroomConsentGranted(context, granted) }
+            )
         }
 
         // Dynamic Theme Picker (Dark, Light, High-Contrast)
@@ -830,6 +1001,61 @@ fun SettingsScreen(
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = ElectricCyan.copy(alpha = 0.14f),
+                            border = BorderStroke(0.75.dp, ElectricCyan.copy(alpha = 0.45f)),
+                            modifier = Modifier
+                                .weight(1f, fill = false)
+                                .semantics(mergeDescendants = true) {}
+                                .testTag("active_trigger_keyword_badge")
+                        ) {
+                            Text(
+                                text = if (customTriggerKeywords.isEmpty()) {
+                                    "Active Trigger: \"$wakeNickname\""
+                                } else {
+                                    "Active Trigger: \"$wakeNickname\" (+${customTriggerKeywords.size} extra)"
+                                },
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    color = ElectricCyan,
+                                    fontWeight = FontWeight.Bold
+                                ),
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                            )
+                        }
+                        if (!wakeNickname.equals(AppPreferencesManager.DEFAULT_WAKE_NICKNAME, ignoreCase = true) ||
+                            customTriggerKeywords.isNotEmpty() ||
+                            requireWakeGreetingPrefix
+                        ) {
+                            TextButton(
+                                onClick = {
+                                    AppPreferencesManager.resetWakeTriggerSettings(context)
+                                    lastObservedWakeNickname = AppPreferencesManager.DEFAULT_WAKE_NICKNAME
+                                    nicknameDraft = AppPreferencesManager.DEFAULT_WAKE_NICKNAME
+                                    customAliasDraft = ""
+                                    customAliasError = null
+                                    nicknameErrorMessage = null
+                                    wakeFeedbackMessage = "Reset trigger keyword to \"${AppPreferencesManager.DEFAULT_WAKE_NICKNAME}\"."
+                                    syncProfilePreferencesToCloud(AppPreferencesManager.DEFAULT_WAKE_NICKNAME)
+                                },
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("reset_wake_nickname_button")
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.wake_reset_default_button),
+                                    fontSize = 11.5.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -859,6 +1085,38 @@ fun SettingsScreen(
                                 .weight(1f)
                                 .testTag("wake_nickname_input")
                         )
+                        FilledTonalIconButton(
+                            onClick = {
+                                if (isRecordingNickname) {
+                                    nicknameVoiceCaptureManager.stopCaptureAndSubmit()
+                                } else if (ListeningStateManager.hasRecordAudioPermission(context)) {
+                                    startSpokenNicknameCapture()
+                                } else {
+                                    speakNicknamePermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                }
+                            },
+                            enabled = !isSavingNickname && !isTranscribingNickname,
+                            colors = IconButtonDefaults.filledTonalIconButtonColors(
+                                containerColor = if (isRecordingNickname) RoseError.copy(alpha = 0.22f) else ElectricCyan.copy(alpha = 0.16f),
+                                contentColor = if (isRecordingNickname) RoseError else ElectricCyan
+                            ),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("speak_wake_nickname_button")
+                        ) {
+                            if (isTranscribingNickname) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    strokeWidth = 2.dp,
+                                    color = ElectricCyan
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = if (isRecordingNickname) Icons.Default.Stop else Icons.Default.Mic,
+                                    contentDescription = stringResource(R.string.cd_speak_wake_nickname)
+                                )
+                            }
+                        }
                         Button(
                             onClick = { saveAndActivateNickname(nicknameDraft) },
                             enabled = nicknameDraft.trim().isNotEmpty() && !isSavingNickname,
@@ -884,6 +1142,18 @@ fun SettingsScreen(
                                 fontWeight = FontWeight.Bold
                             )
                         }
+                    }
+
+                    if (isRecordingNickname) {
+                        Text(
+                            text = stringResource(R.string.wake_speak_nickname_listening),
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                color = ElectricCyan,
+                                fontWeight = FontWeight.Medium,
+                                fontSize = 11.5.sp
+                            ),
+                            modifier = Modifier.testTag("wake_speak_nickname_status")
+                        )
                     }
 
                     if (!nicknameErrorMessage.isNullOrBlank()) {
@@ -1127,6 +1397,10 @@ fun SettingsScreen(
                             checked = lockScreenAccessEnabled,
                             onCheckedChange = { enabled ->
                                 AppPreferencesManager.setLockScreenAccessEnabled(context, enabled)
+                                ListeningStateManager.refreshWakePowerPolicy(context)
+                                if (ListeningStateManager.wakeStandbyActive.value) {
+                                    ListeningStateManager.startWakeWordStandby(context, playStartCue = false)
+                                }
                                 wakeFeedbackMessage = if (enabled) {
                                     "Lock-screen wake & hands-free mic enabled."
                                 } else {
@@ -1199,6 +1473,182 @@ fun SettingsScreen(
                                 fontSize = 11.5.sp
                             ),
                             modifier = Modifier.testTag("wake_feedback_message")
+                        )
+                    }
+                }
+            }
+        }
+
+        // Extra Custom Trigger Keywords & Greeting Prefix Rule
+        item {
+            val triggerBase = wakeNickname.replace(Regex("^(hey|ok|okay|hi|hello|yo)\\s+", RegexOption.IGNORE_CASE), "").trim()
+                .ifBlank { wakeNickname }
+            val examplePhrases = buildString {
+                append("Try saying: \"Hey $triggerBase, explain entropy\"")
+                if (!requireWakeGreetingPrefix && !wakeNickname.equals("Hey $triggerBase", ignoreCase = true)) {
+                    append(" or \"$wakeNickname, switch on\"")
+                }
+            }
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("wake_alias_keywords_card"),
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                border = BorderStroke(1.dp, ElectricCyan.copy(alpha = 0.35f))
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = stringResource(R.string.wake_extra_keywords_title),
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold)
+                    )
+                    Text(
+                        text = stringResource(R.string.wake_extra_keywords_subtitle),
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            fontSize = 11.5.sp
+                        )
+                    )
+                    Text(
+                        text = examplePhrases,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            color = ElectricCyan,
+                            fontSize = 11.sp
+                        ),
+                        modifier = Modifier.testTag("wake_trigger_preview")
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedTextField(
+                            value = customAliasDraft,
+                            onValueChange = { updated ->
+                                customAliasDraft = updated.take(32)
+                                customAliasError = null
+                            },
+                            label = { Text(stringResource(R.string.wake_extra_keyword_label)) },
+                            placeholder = {
+                                Text(stringResource(R.string.wake_extra_keyword_placeholder), fontSize = 12.sp)
+                            },
+                            singleLine = true,
+                            isError = customAliasError != null,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("wake_alias_input")
+                        )
+                        FilledTonalButton(
+                            onClick = {
+                                val added = AppPreferencesManager.addCustomTriggerKeyword(context, customAliasDraft)
+                                if (added) {
+                                    val addedName = WakeWordDetector.sanitizeNickname(customAliasDraft)
+                                    customAliasDraft = ""
+                                    customAliasError = null
+                                    wakeFeedbackMessage = "Added trigger keyword \"$addedName\"."
+                                } else {
+                                    customAliasError = context.getString(R.string.wake_extra_keyword_duplicate_or_limit)
+                                }
+                            },
+                            enabled = customAliasDraft.trim().isNotEmpty() &&
+                                customTriggerKeywords.size < AppPreferencesManager.MAX_CUSTOM_TRIGGER_KEYWORDS,
+                            colors = ButtonDefaults.filledTonalButtonColors(
+                                containerColor = ElectricCyan.copy(alpha = 0.18f),
+                                contentColor = ElectricCyan
+                            ),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("add_wake_alias_button")
+                        ) {
+                            Text(
+                                text = stringResource(R.string.wake_extra_keyword_add),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+
+                    if (!customAliasError.isNullOrBlank()) {
+                        Text(
+                            text = customAliasError ?: "",
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                color = RoseError,
+                                fontSize = 11.sp
+                            ),
+                            modifier = Modifier.testTag("wake_alias_error")
+                        )
+                    }
+
+                    if (customTriggerKeywords.isNotEmpty()) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            customTriggerKeywords.forEach { alias ->
+                                InputChip(
+                                    selected = true,
+                                    onClick = {
+                                        AppPreferencesManager.removeCustomTriggerKeyword(context, alias)
+                                        wakeFeedbackMessage = "Removed trigger keyword \"$alias\"."
+                                    },
+                                    label = { Text(alias, fontSize = 11.5.sp) },
+                                    trailingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Default.Close,
+                                            contentDescription = "${stringResource(R.string.cd_remove_trigger_keyword)} $alias",
+                                            modifier = Modifier
+                                                .size(16.dp)
+                                                .testTag("remove_wake_alias_$alias")
+                                        )
+                                    },
+                                    colors = InputChipDefaults.inputChipColors(
+                                        selectedContainerColor = EmeraldSuccess.copy(alpha = 0.18f),
+                                        selectedLabelColor = EmeraldSuccess,
+                                        selectedTrailingIconColor = EmeraldSuccess
+                                    ),
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("wake_alias_chip_$alias")
+                                )
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(R.string.wake_require_greeting_title),
+                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium)
+                            )
+                            Text(
+                                text = stringResource(R.string.wake_require_greeting_subtitle),
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    fontSize = 11.sp
+                                )
+                            )
+                        }
+                        Switch(
+                            checked = requireWakeGreetingPrefix,
+                            onCheckedChange = { required ->
+                                AppPreferencesManager.setRequireWakeGreetingPrefix(context, required)
+                                wakeFeedbackMessage = if (required) {
+                                    "Greeting prefix required (\"Hey $triggerBase\")."
+                                } else {
+                                    "Direct keyword or greeting triggers enabled."
+                                }
+                            },
+                            colors = SwitchDefaults.colors(checkedThumbColor = ElectricCyan),
+                            modifier = Modifier.testTag("wake_require_greeting_switch")
                         )
                     }
                 }
@@ -1393,6 +1843,146 @@ fun SettingsScreen(
                             .fillMaxWidth()
                             .testTag("tts_speech_pitch_slider")
                     )
+                }
+            }
+        }
+
+        // Speech Detection Sensitivity Calibration Card
+        item {
+            val activeSpeechPreset = AppPreferencesManager.resolveSpeechSensitivityPreset(speechDetectionSensitivity)
+            val speechPercent = (speechDetectionSensitivity * 100f).toInt()
+            val uncertaintyCutoffPct = (AppPreferencesManager.doubtHighlightThreshold(speechDetectionSensitivity) * 100f).toInt()
+            val accentColor = when (activeSpeechPreset) {
+                SpeechSensitivityPreset.FOCUSED -> EmeraldSuccess
+                SpeechSensitivityPreset.BALANCED -> ElectricCyan
+                SpeechSensitivityPreset.HIGH -> NeonViolet
+            }
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("speech_sensitivity_card"),
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                border = BorderStroke(1.dp, accentColor.copy(alpha = 0.5f))
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Tune,
+                                contentDescription = stringResource(R.string.cd_speech_sensitivity_icon),
+                                tint = accentColor,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = stringResource(R.string.speech_sensitivity_title),
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold)
+                            )
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = accentColor.copy(alpha = 0.18f),
+                            modifier = Modifier
+                                .semantics(mergeDescendants = true) {}
+                                .testTag("speech_sensitivity_badge")
+                        ) {
+                            Text(
+                                text = "${activeSpeechPreset.label} • $speechPercent%",
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    color = accentColor,
+                                    fontWeight = FontWeight.Bold
+                                ),
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = stringResource(R.string.speech_sensitivity_subtitle),
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            fontSize = 11.5.sp,
+                            lineHeight = 16.sp
+                        )
+                    )
+
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        SpeechSensitivityPreset.entries.forEach { preset ->
+                            FilterChip(
+                                selected = activeSpeechPreset == preset,
+                                onClick = {
+                                    AppPreferencesManager.setSpeechSensitivityPreset(context, preset)
+                                    ListeningStateManager.refreshWakePowerPolicy(context)
+                                },
+                                label = { Text(preset.label, fontSize = 12.sp) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = accentColor.copy(alpha = 0.22f),
+                                    selectedLabelColor = accentColor
+                                ),
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("speech_sensitivity_preset_${preset.name}")
+                            )
+                        }
+                    }
+
+                    Slider(
+                        value = speechDetectionSensitivity,
+                        onValueChange = { rawValue ->
+                            AppPreferencesManager.setSpeechDetectionSensitivity(context, rawValue)
+                            ListeningStateManager.refreshWakePowerPolicy(context)
+                        },
+                        valueRange = AppPreferencesManager.MIN_SPEECH_SENSITIVITY..AppPreferencesManager.MAX_SPEECH_SENSITIVITY,
+                        steps = 7,
+                        colors = SliderDefaults.colors(
+                            thumbColor = accentColor,
+                            activeTrackColor = accentColor
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("speech_sensitivity_slider")
+                    )
+
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(1.dp, accentColor.copy(alpha = 0.35f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .semantics(mergeDescendants = true) {}
+                            .testTag("speech_sensitivity_summary")
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            Text(
+                                text = activeSpeechPreset.description,
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    fontSize = 11.5.sp
+                                )
+                            )
+                            Text(
+                                text = "Doubt trigger threshold: $uncertaintyCutoffPct% • Pause window: ${wakePowerPolicy.minSilenceCompleteMs}ms • Private filter: Protected",
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    color = accentColor,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -1875,19 +2465,10 @@ fun SettingsScreen(
                                 OutlinedButton(
                                     onClick = {
                                         try {
-                                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                                                val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-                                                    data = Uri.parse("package:${context.packageName}")
-                                                }
-                                                context.startActivity(intent)
-                                            }
+                                            val intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                                            context.startActivity(intent)
                                         } catch (e: Exception) {
-                                            try {
-                                                val fallbackIntent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
-                                                context.startActivity(fallbackIntent)
-                                            } catch (e2: Exception) {
-                                                Toast.makeText(context, "Open system settings to disable battery optimization.", Toast.LENGTH_SHORT).show()
-                                            }
+                                            Toast.makeText(context, "Open system settings to disable battery optimization.", Toast.LENGTH_SHORT).show()
                                         }
                                     },
                                     border = BorderStroke(1.dp, AmberWarning),
@@ -2155,6 +2736,239 @@ fun SettingsScreen(
                                 color = MaterialTheme.colorScheme.primary,
                                 fontSize = 11.5.sp
                             )
+                        )
+                    }
+                }
+            }
+        }
+
+        // AI Persona & Custom Personality Selector
+        item {
+            val activePersonaName = if (aiPersona == AiPersonaPreset.CUSTOM) {
+                customPersonaName.ifBlank { AiPersonaPreset.CUSTOM.label }
+            } else {
+                aiPersona.label
+            }
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("ai_persona_settings_card"),
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                border = BorderStroke(1.dp, NeonViolet.copy(alpha = 0.5f))
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.AutoAwesome,
+                                contentDescription = stringResource(R.string.cd_ai_persona_icon),
+                                tint = NeonViolet,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = stringResource(R.string.ai_persona_settings_title),
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold)
+                            )
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = NeonViolet.copy(alpha = 0.18f),
+                            modifier = Modifier
+                                .semantics(mergeDescendants = true) {}
+                                .testTag("active_ai_persona_badge")
+                        ) {
+                            Text(
+                                text = activePersonaName,
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    color = NeonViolet,
+                                    fontWeight = FontWeight.Bold
+                                ),
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = stringResource(R.string.ai_persona_settings_subtitle),
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            fontSize = 11.5.sp,
+                            lineHeight = 16.sp
+                        )
+                    )
+
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        AiPersonaPreset.entries.forEach { preset ->
+                            FilterChip(
+                                selected = aiPersona == preset,
+                                onClick = {
+                                    AppPreferencesManager.setAiPersona(context, preset)
+                                    personaErrorMessage = null
+                                    personaFeedbackMessage = "Active persona: ${
+                                        if (preset == AiPersonaPreset.CUSTOM) {
+                                            customPersonaName.ifBlank { preset.label }
+                                        } else {
+                                            preset.label
+                                        }
+                                    }"
+                                },
+                                label = { Text(preset.label, fontSize = 12.sp) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = NeonViolet.copy(alpha = 0.22f),
+                                    selectedLabelColor = NeonViolet
+                                ),
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("ai_persona_chip_${preset.name}")
+                            )
+                        }
+                    }
+
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(1.dp, NeonViolet.copy(alpha = 0.3f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .semantics(mergeDescendants = true) {}
+                            .testTag("ai_persona_preview")
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            Text(
+                                text = aiPersona.tagline,
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    color = NeonViolet,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            )
+                            Text(
+                                text = AppPreferencesManager.activePersonaInstruction(),
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    fontSize = 11.sp,
+                                    lineHeight = 15.sp
+                                )
+                            )
+                        }
+                    }
+
+                    AnimatedVisibility(visible = aiPersona == AiPersonaPreset.CUSTOM) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("custom_persona_editor"),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedTextField(
+                                value = customPersonaNameDraft,
+                                onValueChange = {
+                                    customPersonaNameDraft = it.take(40)
+                                    personaErrorMessage = null
+                                },
+                                label = { Text(stringResource(R.string.custom_persona_name_label)) },
+                                placeholder = { Text(stringResource(R.string.custom_persona_name_placeholder)) },
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedBorderColor = NeonViolet,
+                                    focusedLabelColor = NeonViolet
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("custom_persona_name_input")
+                            )
+
+                            OutlinedTextField(
+                                value = customPersonaPromptDraft,
+                                onValueChange = {
+                                    customPersonaPromptDraft = it.take(500)
+                                    personaErrorMessage = null
+                                },
+                                label = { Text(stringResource(R.string.custom_persona_prompt_label)) },
+                                placeholder = { Text(stringResource(R.string.custom_persona_prompt_placeholder)) },
+                                minLines = 2,
+                                maxLines = 4,
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedBorderColor = NeonViolet,
+                                    focusedLabelColor = NeonViolet
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("custom_persona_prompt_input")
+                            )
+
+                            if (!personaErrorMessage.isNullOrBlank()) {
+                                Text(
+                                    text = personaErrorMessage.orEmpty(),
+                                    style = MaterialTheme.typography.bodySmall.copy(
+                                        color = RoseError,
+                                        fontSize = 11.sp
+                                    ),
+                                    modifier = Modifier.testTag("custom_persona_error")
+                                )
+                            }
+
+                            Button(
+                                onClick = {
+                                    if (AppPreferencesManager.setCustomPersona(
+                                            context = context,
+                                            name = customPersonaNameDraft,
+                                            instructions = customPersonaPromptDraft
+                                        )
+                                    ) {
+                                        personaErrorMessage = null
+                                        personaFeedbackMessage = "Saved custom persona \"${AppPreferencesManager.activePersonaDisplayName()}\""
+                                        focusManager.clearFocus()
+                                        keyboardController?.hide()
+                                        Toast.makeText(
+                                            context,
+                                            personaFeedbackMessage,
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    } else {
+                                        personaErrorMessage = context.getString(R.string.custom_persona_validation_error)
+                                    }
+                                },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = NeonViolet,
+                                    contentColor = Slate950
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("save_custom_persona_button")
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.custom_persona_save_button),
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
+
+                    if (!personaFeedbackMessage.isNullOrBlank()) {
+                        Text(
+                            text = personaFeedbackMessage.orEmpty(),
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                color = EmeraldSuccess,
+                                fontSize = 11.5.sp
+                            ),
+                            modifier = Modifier.testTag("ai_persona_feedback_text")
                         )
                     }
                 }
@@ -2689,6 +3503,41 @@ fun SettingsScreen(
                             lineHeight = 20.sp
                         )
                     )
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    OutlinedButton(
+                        onClick = {
+                            coroutineScope.launch {
+                                ListeningStateManager.clearAllIntelligenceAndPrivacyData(context)
+                                fullCachedCount = 0
+                                cachedOfflineCount = 0
+                                Toast.makeText(
+                                    context,
+                                    context.getString(R.string.settings_clear_analytics_toast),
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        },
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = RoseError),
+                        border = BorderStroke(1.dp, RoseError.copy(alpha = 0.55f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .minimumInteractiveComponentSize()
+                            .testTag("settings_clear_analytics_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.DeleteSweep,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = stringResource(R.string.settings_clear_analytics_button),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
                 }
             }
         }

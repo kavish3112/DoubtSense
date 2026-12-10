@@ -173,9 +173,9 @@ class DoubtAnalysisEngine {
                  * Doubt Type: e.g. Working principle, Formula derivation, Conceptual difference, Syntax, etc.
                - Resolve anaphora (e.g. "how do they work together?" -> "they" refers to multiple decision trees).
             
-            2. DOUBT IDENTIFICATION:
-               - Check if this is a genuine doubt, uncertainty, or confusion.
-               - If it is not a doubt (casual statement, greeting, agreement), set isDoubt=false.
+            2. TECHNICAL DOUBT IDENTIFICATION:
+               - Majorly sense technical, STEM, software/coding, engineering, scientific, mathematical, or academic/conceptual doubts, confusion, or uncertainty.
+               - Do NOT detect private or personal conversation doubts (relationships, gossip, household chores, dinner/errands, personal finances, casual small talk)—set isDoubt=false for those as well as greetings or simple agreement.
             
             3. AMBIGUITY & CLARIFICATION:
                - If context is insufficient or open to multiple interpretations, acknowledge uncertainty (isAmbiguous=true).
@@ -289,10 +289,16 @@ class DoubtAnalysisEngine {
         doubt: DoubtItem,
         userClarification: String,
         style: String = "Detailed technical explanation",
-        factCheckingMode: Boolean = false
+        factCheckingMode: Boolean = false,
+        aiPersonaPrompt: String = com.example.util.AppPreferencesManager.activePersonaInstruction()
     ): String = withContext(Dispatchers.IO) {
+        val personaLine = if (aiPersonaPrompt.isNotBlank()) {
+            "\n            ACTIVE AI PERSONA:\n            $aiPersonaPrompt"
+        } else {
+            ""
+        }
         val prompt = """
-            You are DoubtSense's Personalised Answer Intelligence.
+            You are DoubtSense's Personalised Answer Intelligence.$personaLine
             
             ORIGINAL DETECTED DOUBT: "${doubt.doubtSnippet}"
             SUBJECT: ${doubt.subject}
@@ -312,7 +318,7 @@ class DoubtAnalysisEngine {
             INSTRUCTIONS:
             1. Directly resolve the user's specific point of confusion revealed by their clarification response.
             2. Do not give a generic topic summary; tailor the explanation directly to what they answered.
-            3. Follow the requested explanation style strictly (e.g. if Python code was requested, provide clear Python implementation with comments; if Mathematical, provide formulas and variables).
+            3. Follow the requested explanation style and active AI persona tone strictly.
             4. Conclude with a 1-sentence Key Takeaway.
         """.trimIndent()
 

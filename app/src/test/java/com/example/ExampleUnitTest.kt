@@ -2119,6 +2119,34 @@ class ExampleUnitTest {
   }
 
   @Test
+  fun wakeWordDetector_recognizesBrandHomophonesAndStripsBareWakeFillers() {
+    val doubtSince = com.example.util.WakeWordDetector.detectWakeNickname(
+      transcript = "Hey doubt since what is osmosis?",
+      configuredNickname = "Hey DoubtSense",
+      sensitivity = com.example.util.WakeSensitivityLevel.BALANCED
+    )
+    assertTrue(doubtSince.matched)
+    assertEquals("what is osmosis?", doubtSince.inlineCommand)
+
+    val doubtsSense = com.example.util.WakeWordDetector.detectWakeNickname(
+      transcript = "Hey doubts sense",
+      configuredNickname = "Hey DoubtSense",
+      sensitivity = com.example.util.WakeSensitivityLevel.BALANCED
+    )
+    assertTrue(doubtsSense.matched)
+    assertEquals("", doubtsSense.inlineCommand)
+
+    assertEquals("", com.example.util.WakeWordDetector.stripBareWakeFiller("wake up"))
+    assertEquals("", com.example.util.WakeWordDetector.stripBareWakeFiller("I have a doubt"))
+    assertEquals("", com.example.util.WakeWordDetector.stripBareWakeFiller("hello"))
+    assertEquals("", com.example.util.WakeWordDetector.stripBareWakeFiller("Are you listening?"))
+    assertEquals(
+      "Why does warm air rise?",
+      com.example.util.WakeWordDetector.stripBareWakeFiller("Why does warm air rise?")
+    )
+  }
+
+  @Test
   fun firestoreUserProfile_toCreateMapAndUpdateMap_omitDocumentIdAndIncludeRequiredFields() {
     val profile = com.example.data.remote.FirestoreUserProfile(
       id = "uid_12345",
@@ -2269,5 +2297,438 @@ class ExampleUnitTest {
       rejectedOversized = true
     }
     assertTrue("Expected >20MB WAV payload to throw IllegalArgumentException", rejectedOversized)
+  }
+
+  @Test
+  fun offlineKnowledgeBase_prioritizesTechnicalDoubtsAndIgnoresPrivateConversations() {
+    // Technical/academic doubts must be detected
+    assertTrue(
+      com.example.ai.OfflineKnowledgeBase.isTechnicalOrAcademicDoubt(
+        "How does backpropagation calculate gradients using the chain rule?"
+      )
+    )
+    assertTrue(
+      com.example.ai.OfflineKnowledgeBase.isLikelyDoubtOrQuestion(
+        "I am not sure how TCP handles packet loss compared to UDP"
+      )
+    )
+    assertTrue(
+      com.example.ai.OfflineKnowledgeBase.isLikelyDoubtOrQuestion(
+        segment = "But how do they actually work together?",
+        surroundingContext = listOf("Random Forest builds an ensemble of decision trees.")
+      )
+    )
+
+    // Private / personal conversation doubts must NOT trigger passive doubt detection
+    val privateQuestions = listOf(
+      "Why didn't Sarah reply to my text message?",
+      "Where did I leave my car keys and my wallet?",
+      "What should we order for dinner tonight?",
+      "Are you mad at me about what my sister said?",
+      "How much rent do I owe my roommate this month?",
+      "When are we leaving for the weekend plans?"
+    )
+    privateQuestions.forEach { utterance ->
+      assertTrue(
+        "Expected private classification for: $utterance",
+        com.example.ai.OfflineKnowledgeBase.isPrivateOrPersonalConversation(utterance)
+      )
+      assertFalse(
+        "Expected passive doubt filter to reject private utterance: $utterance",
+        com.example.ai.OfflineKnowledgeBase.isLikelyDoubtOrQuestion(utterance)
+      )
+    }
+
+    // Defense in depth: even if AI JSON marks a passive private sentence as a doubt,
+    // ContextAnalysisService suppresses it unless forced explicitly.
+    val spoofedAiJson = """
+      {
+        "isDoubt": true,
+        "subject": "Personal",
+        "topic": "Dinner Plans",
+        "intent": "Decide meal",
+        "quickAnswer": "You could order pasta or salad.",
+        "detailedAnswer": "Consider nearby restaurants."
+      }
+    """.trimIndent()
+    val guardedResult = com.example.ai.ContextAnalysisService.parseJsonOrProseResult(
+      rawText = spoofedAiJson,
+      trimmedSegment = "What should we order for dinner tonight?",
+      surroundingContext = emptyList(),
+      factCheckingMode = false,
+      groundingSources = emptyList(),
+      forceDoubt = false
+    )
+    assertNotNull(guardedResult)
+    assertFalse(
+      "Passive mode must suppress private conversation doubt even if model JSON returned isDoubt=true",
+      guardedResult!!.isDoubt
+    )
+  }
+
+  @Test
+  fun operatingModeController_enforcesConsentAndNoAutoInterruptRules() {
+    com.example.ai.OperatingModeController.selectMode(null, com.example.ai.OperatingMode.PERSONAL_LEARNING)
+    assertTrue(com.example.ai.OperatingModeController.canStartAmbientListening())
+    assertTrue(com.example.ai.OperatingModeController.shouldAllowAutoSpeak(userExplicitlyRequested = false))
+    assertTrue(com.example.ai.OperatingModeController.getCapabilities().trackPersonalLearnerProfile)
+
+    com.example.ai.OperatingModeController.selectMode(null, com.example.ai.OperatingMode.UNIVERSAL_CONVERSATION)
+    com.example.ai.OperatingModeController.selectConversationScope(
+      null,
+      com.example.ai.ConversationAnalysisScope.OWN_SPEECH_ONLY
+    )
+    assertTrue(com.example.ai.OperatingModeController.canStartAmbientListening())
+    assertFalse(
+      "Universal mode must never interrupt with unsolicited TTS",
+      com.example.ai.OperatingModeController.shouldAllowAutoSpeak(userExplicitlyRequested = false)
+    )
+    assertTrue(
+      "Universal mode must allow TTS when user explicitly requests it",
+      com.example.ai.OperatingModeController.shouldAllowAutoSpeak(userExplicitlyRequested = true)
+    )
+
+    com.example.ai.OperatingModeController.selectConversationScope(
+      null,
+      com.example.ai.ConversationAnalysisScope.CONSENTING_CONVERSATION
+    )
+    com.example.ai.OperatingModeController.setUniversalConsentGranted(null, false)
+    assertFalse(com.example.ai.OperatingModeController.canStartAmbientListening())
+    com.example.ai.OperatingModeController.setUniversalConsentGranted(null, true)
+    assertTrue(com.example.ai.OperatingModeController.canStartAmbientListening())
+
+    com.example.ai.OperatingModeController.selectMode(null, com.example.ai.OperatingMode.CLASSROOM_INTELLIGENCE)
+    com.example.ai.OperatingModeController.setClassroomConsentGranted(null, false)
+    assertFalse(com.example.ai.OperatingModeController.canStartAmbientListening())
+    assertTrue(com.example.ai.OperatingModeController.getCapabilities().anonymizeParticipants)
+    assertFalse(com.example.ai.OperatingModeController.shouldAllowAutoSpeak(userExplicitlyRequested = false))
+    com.example.ai.OperatingModeController.setClassroomConsentGranted(null, true)
+    assertTrue(com.example.ai.OperatingModeController.canStartAmbientListening())
+
+    // Reset default
+    com.example.ai.OperatingModeController.selectMode(null, com.example.ai.OperatingMode.PERSONAL_LEARNING)
+    com.example.ai.OperatingModeController.selectConversationScope(
+      null,
+      com.example.ai.ConversationAnalysisScope.OWN_SPEECH_ONLY
+    )
+    com.example.ai.OperatingModeController.setClassroomConsentGranted(null, false)
+    com.example.ai.OperatingModeController.setUniversalConsentGranted(null, false)
+  }
+
+  @Test
+  fun hybridDoubtClassifier_classifiesAllEightCategoriesAndSuppressesDuplicateFragments() {
+    com.example.ai.HybridDoubtClassifier.clearDeduplicationHistory()
+    assertEquals(
+      com.example.data.model.DoubtCategory.DIRECT_QUESTION,
+      com.example.ai.HybridDoubtClassifier.classifyCategoryByRules("How does gradient descent minimize loss?")
+    )
+    assertEquals(
+      com.example.data.model.DoubtCategory.INDIRECT_DOUBT,
+      com.example.ai.HybridDoubtClassifier.classifyCategoryByRules("I am not sure how backpropagation scales with depth")
+    )
+    assertEquals(
+      com.example.data.model.DoubtCategory.CONCEPTUAL_CONFUSION,
+      com.example.ai.HybridDoubtClassifier.classifyCategoryByRules("I am confused about entropy and it makes no sense to me")
+    )
+    assertEquals(
+      com.example.data.model.DoubtCategory.CLARIFICATION_REQUEST,
+      com.example.ai.HybridDoubtClassifier.classifyCategoryByRules("Could you clarify what you mean by variance?")
+    )
+    assertEquals(
+      com.example.data.model.DoubtCategory.POSSIBLE_MISCONCEPTION,
+      com.example.ai.HybridDoubtClassifier.classifyCategoryByRules("Wait, so recursion always uses less memory than iteration?")
+    )
+    assertEquals(
+      com.example.data.model.DoubtCategory.MISSING_PREREQUISITE,
+      com.example.ai.HybridDoubtClassifier.classifyCategoryByRules("I don't even know what derivatives are before learning chain rule")
+    )
+    assertEquals(
+      com.example.data.model.DoubtCategory.REQUEST_FOR_EXAMPLE,
+      com.example.ai.HybridDoubtClassifier.classifyCategoryByRules("Give me a worked example of Bayes theorem")
+    )
+    assertEquals(
+      com.example.data.model.DoubtCategory.ORDINARY_CONVERSATION,
+      com.example.ai.HybridDoubtClassifier.classifyCategoryByRules("Let's grab coffee after lunch")
+    )
+
+    // Duplicate fragment suppression
+    val utterance = "How does gradient descent minimize loss function?"
+    assertFalse(com.example.ai.HybridDoubtClassifier.isDuplicateFragment(utterance, nowMillis = 10_000L))
+    com.example.ai.HybridDoubtClassifier.recordProcessedFragment(utterance, wasDoubt = true, nowMillis = 10_000L)
+    assertTrue(
+      "Immediate repeat of identical fragment should be suppressed",
+      com.example.ai.HybridDoubtClassifier.isDuplicateFragment("how does gradient descent minimize loss function", nowMillis = 12_000L)
+    )
+    assertFalse(
+      "Repeat after window expiry should not be suppressed",
+      com.example.ai.HybridDoubtClassifier.isDuplicateFragment(utterance, windowMillis = 5_000L, nowMillis = 20_000L)
+    )
+    com.example.ai.HybridDoubtClassifier.clearDeduplicationHistory()
+  }
+
+  @Test
+  fun languageUnderstandingService_detectsCodeSwitchedDoubtsAndIgnoresCasualChatter() {
+    com.example.ai.HybridDoubtClassifier.clearDeduplicationHistory()
+
+    // 1. Hinglish code-switched academic doubt preserves English ML terminology
+    val hinglish = com.example.ai.LanguageUnderstandingService.analyzeLanguageAndSignals(
+      "backpropagation ka gradient samajh nahi aaya"
+    )
+    assertTrue(hinglish.detectedLanguage.contains("Hinglish"))
+    assertTrue(hinglish.isCodeSwitched)
+    assertTrue(hinglish.preservedTechnicalTerms.contains("backpropagation"))
+    assertTrue(hinglish.hasAnyDoubtCue)
+    val hinglishClass = com.example.ai.HybridDoubtClassifier.buildClassification(
+      segment = "backpropagation ka gradient samajh nahi aaya",
+      surroundingContext = emptyList(),
+      analysisResult = null
+    )
+    assertEquals(com.example.data.model.DoubtCategory.CONCEPTUAL_CONFUSION, hinglishClass.doubtCategory)
+    assertTrue(hinglishClass.detectedLanguage.contains("Hinglish"))
+
+    // 2. Spanish technical question
+    val spanish = com.example.ai.LanguageUnderstandingService.analyzeLanguageAndSignals(
+      "¿Cómo funciona gradient descent?"
+    )
+    assertTrue(spanish.detectedLanguage.contains("Spanish"))
+    assertTrue(spanish.hasLocalizedQuestionCue)
+    assertTrue(spanish.preservedTechnicalTerms.contains("gradient descent"))
+    assertEquals(
+      com.example.data.model.DoubtCategory.DIRECT_QUESTION,
+      com.example.ai.HybridDoubtClassifier.classifyCategoryByRules("¿Cómo funciona gradient descent?")
+    )
+
+    // 3. Casual Hinglish personal chatter (non-technical) must be rejected
+    val casualHinglish = "aaj dinner me kya khana hai?"
+    assertTrue(com.example.ai.OfflineKnowledgeBase.isPrivateOrPersonalConversation(casualHinglish))
+    assertEquals(
+      com.example.data.model.DoubtCategory.ORDINARY_CONVERSATION,
+      com.example.ai.HybridDoubtClassifier.classifyCategoryByRules(casualHinglish)
+    )
+  }
+
+  @Test
+  fun speechDetectionSensitivity_adjustsThresholdAndCaptureTimingWhileBlockingPrivateDoubts() {
+    val focusedCutoff = com.example.util.AppPreferencesManager.doubtHighlightThreshold(0.30f)
+    val balancedCutoff = com.example.util.AppPreferencesManager.doubtHighlightThreshold(0.60f)
+    val highCutoff = com.example.util.AppPreferencesManager.doubtHighlightThreshold(0.90f)
+    assertTrue(focusedCutoff > balancedCutoff)
+    assertEquals(0.45f, balancedCutoff, 0.01f)
+    assertTrue(balancedCutoff > highCutoff)
+
+    val subtleTechUtterance = "Backpropagation gradient behavior is still fuzzy here"
+    assertFalse(
+      com.example.ai.OfflineKnowledgeBase.isLikelyDoubtOrQuestion(
+        segment = subtleTechUtterance,
+        speechSensitivity = 0.30f
+      )
+    )
+    assertTrue(
+      com.example.ai.OfflineKnowledgeBase.isLikelyDoubtOrQuestion(
+        segment = subtleTechUtterance,
+        speechSensitivity = 0.90f
+      )
+    )
+
+    // Private conversations must remain filtered even at maximum sensitivity
+    assertFalse(
+      com.example.ai.OfflineKnowledgeBase.isLikelyDoubtOrQuestion(
+        segment = "Why didn't my boyfriend reply to my text for dinner?",
+        speechSensitivity = 1.0f
+      )
+    )
+
+    val highPolicy = com.example.util.BatteryMonitor.computeIdleWakePolicy(
+      powerSaverEnabled = false,
+      batterySaverMode = false,
+      lowPowerMode = false,
+      configuredSensitivity = com.example.util.WakeSensitivityLevel.BALANCED,
+      idleState = com.example.util.DeviceIdleState(),
+      batteryStatus = com.example.util.DeviceBatteryStatus(85, isPowerSaveMode = false, isLowBattery = false),
+      speechDetectionSensitivity = 0.90f
+    )
+    val focusedPolicy = com.example.util.BatteryMonitor.computeIdleWakePolicy(
+      powerSaverEnabled = false,
+      batterySaverMode = false,
+      lowPowerMode = false,
+      configuredSensitivity = com.example.util.WakeSensitivityLevel.BALANCED,
+      idleState = com.example.util.DeviceIdleState(),
+      batteryStatus = com.example.util.DeviceBatteryStatus(85, isPowerSaveMode = false, isLowBattery = false),
+      speechDetectionSensitivity = 0.30f
+    )
+    assertTrue(highPolicy.minSilenceCompleteMs < focusedPolicy.minSilenceCompleteMs)
+    assertTrue(highPolicy.minInputLengthMs < focusedPolicy.minInputLengthMs)
+  }
+
+  @Test
+  fun aiPersona_buildAnalysisPromptIncludesPresetOrCustomPersonaDirective() {
+    try {
+      com.example.util.AppPreferencesManager.setAiPersona(
+        null,
+        com.example.util.AiPersonaPreset.SOCRATIC_MENTOR
+      )
+      val socraticPrompt = com.example.ai.ContextAnalysisService.buildAnalysisPrompt(
+        trimmedSegment = "How does gradient descent find a minimum?",
+        surroundingContext = emptyList(),
+        factCheckingMode = false,
+        includeJsonSchemaHint = true
+      )
+      assertTrue(socraticPrompt.contains("ACTIVE AI PERSONA:"))
+      assertTrue(socraticPrompt.contains("Socratic Mentor"))
+
+      // Invalid short custom persona is rejected
+      assertFalse(com.example.util.AppPreferencesManager.setCustomPersona(null, "A", "short"))
+
+      // Valid custom persona updates active instruction and prompt
+      assertTrue(
+        com.example.util.AppPreferencesManager.setCustomPersona(
+          context = null,
+          name = "Exam Math Coach",
+          instructions = "Use crisp formulas, intuition, and one check question."
+        )
+      )
+      val customPrompt = com.example.ai.ContextAnalysisService.buildAnalysisPrompt(
+        trimmedSegment = "Explain chain rule derivatives",
+        surroundingContext = emptyList(),
+        factCheckingMode = false,
+        includeJsonSchemaHint = false
+      )
+      assertEquals("Exam Math Coach", com.example.util.AppPreferencesManager.activePersonaDisplayName())
+      assertTrue(customPrompt.contains("Exam Math Coach"))
+      assertTrue(customPrompt.contains("Use crisp formulas, intuition, and one check question."))
+    } finally {
+      com.example.util.AppPreferencesManager.setAiPersona(
+        null,
+        com.example.util.AiPersonaPreset.ACADEMIC_TUTOR
+      )
+    }
+  }
+
+  @Test
+  fun voiceCommandProcessor_parsesSwitchOnAndSpokenActionComments() {
+    assertEquals(
+      com.example.util.VoiceCommand.SWITCH_ON_APP,
+      com.example.util.VoiceCommandProcessor.parseCommand("switch on")
+    )
+    assertEquals(
+      com.example.util.VoiceCommand.SWITCH_ON_APP,
+      com.example.util.VoiceCommandProcessor.parseCommand("Please turn on doubtsense")
+    )
+    assertEquals(
+      com.example.util.VoiceCommand.OPEN_LIVE_SENSE,
+      com.example.util.VoiceCommandProcessor.parseCommand("switch on live sense")
+    )
+    assertEquals(
+      com.example.util.VoiceCommand.OPEN_ANSWERS,
+      com.example.util.VoiceCommandProcessor.parseCommand("turn on answers")
+    )
+    assertEquals(
+      com.example.util.VoiceCommand.READ_LAST_ANSWER,
+      com.example.util.VoiceCommandProcessor.parseCommand("read the answer aloud")
+    )
+    assertEquals(
+      com.example.util.VoiceCommand.STOP_SPEAKING,
+      com.example.util.VoiceCommandProcessor.parseCommand("stop speaking")
+    )
+    assertEquals(
+      com.example.util.VoiceCommand.ENABLE_FACT_CHECK,
+      com.example.util.VoiceCommandProcessor.parseCommand("turn on fact check")
+    )
+    assertEquals(
+      com.example.util.VoiceCommand.DISABLE_AUTO_READ,
+      com.example.util.VoiceCommandProcessor.parseCommand("turn off auto read")
+    )
+    assertEquals(
+      com.example.util.VoiceCommand.MODE_CLASSROOM,
+      com.example.util.VoiceCommandProcessor.parseCommand("classroom mode")
+    )
+    assertEquals(
+      com.example.util.VoiceCommand.SENSITIVITY_HIGH,
+      com.example.util.VoiceCommandProcessor.parseCommand("high sensitivity")
+    )
+    assertEquals(
+      com.example.util.VoiceCommand.SENSITIVITY_FOCUSED,
+      com.example.util.VoiceCommandProcessor.parseCommand("focused sensitivity")
+    )
+
+    // Question guard prevents learning doubts from matching UI command keywords
+    assertNull(com.example.util.VoiceCommandProcessor.parseCommand("What is dark mode?"))
+    assertNull(com.example.util.VoiceCommandProcessor.parseCommand("How does high sensitivity work?"))
+    assertNull(com.example.util.VoiceCommandProcessor.parseCommand("Explain switch on voltage"))
+
+    // Inline speak-aloud directive routes straight to Answers with immediate TTS
+    val readAloudQuestion = com.example.util.VoiceCommandProcessor.parseSectionQueryDirective(
+      "read aloud what is entropy"
+    )
+    assertNotNull(readAloudQuestion)
+    assertEquals(com.example.util.VoiceTargetSection.ANSWERS, readAloudQuestion!!.section)
+    assertEquals("what is entropy", readAloudQuestion.query)
+    assertTrue(readAloudQuestion.speakAloudImmediately)
+
+    // Bare "read the answer aloud" is handled as READ_LAST_ANSWER rather than a query
+    assertNull(com.example.util.VoiceCommandProcessor.parseSectionQueryDirective("read aloud it"))
+    assertNull(com.example.util.VoiceCommandProcessor.parseSectionQueryDirective("read the answer aloud"))
+  }
+
+  @Test
+  fun wakeWordDetector_supportsCustomAlternateKeywordsAndGreetingPrefixRule() {
+    val aliases = listOf("Professor", "Doubt AI")
+
+    // Matches custom alternate keyword cleanly and preserves inline command
+    val profMatch = com.example.util.WakeWordDetector.detectWakeNickname(
+      transcript = "Hey Professor, explain gradient descent",
+      configuredNickname = "Nova",
+      sensitivity = com.example.util.WakeSensitivityLevel.BALANCED,
+      alternateKeywords = aliases,
+      requireGreetingPrefix = false
+    )
+    assertTrue(profMatch.matched)
+    assertEquals("Professor", profMatch.nicknameUsed)
+    assertEquals("explain gradient descent", profMatch.inlineCommand)
+
+    // Matches direct multi-word custom alias when prefix is not required
+    val aliasDirect = com.example.util.WakeWordDetector.detectWakeNickname(
+      transcript = "Doubt AI, switch on live sense",
+      configuredNickname = "Nova",
+      sensitivity = com.example.util.WakeSensitivityLevel.BALANCED,
+      alternateKeywords = aliases,
+      requireGreetingPrefix = false
+    )
+    assertTrue(aliasDirect.matched)
+    assertEquals("Doubt AI", aliasDirect.nicknameUsed)
+    assertEquals("switch on live sense", aliasDirect.inlineCommand)
+
+    // Strict greeting-prefix mode rejects bare keyword inside casual lecture speech
+    val casualMention = com.example.util.WakeWordDetector.detectWakeNickname(
+      transcript = "The star became a nova explosion yesterday",
+      configuredNickname = "Nova",
+      sensitivity = com.example.util.WakeSensitivityLevel.HIGH,
+      alternateKeywords = aliases,
+      requireGreetingPrefix = true
+    )
+    assertFalse("Casual standalone word should not trigger when greeting prefix is required", casualMention.matched)
+
+    // Strict greeting-prefix mode still activates cleanly when preceded by a greeting
+    val prefixedPrimary = com.example.util.WakeWordDetector.detectWakeNickname(
+      transcript = "Hey Nova, what is a nova?",
+      configuredNickname = "Nova",
+      sensitivity = com.example.util.WakeSensitivityLevel.HIGH,
+      alternateKeywords = aliases,
+      requireGreetingPrefix = true
+    )
+    assertTrue(prefixedPrimary.matched)
+    assertEquals("Nova", prefixedPrimary.nicknameUsed)
+    assertEquals("what is a nova?", prefixedPrimary.inlineCommand)
+
+    val prefixedAlias = com.example.util.WakeWordDetector.detectWakeNickname(
+      transcript = "Ok Professor, summarize recursion",
+      configuredNickname = "Nova",
+      sensitivity = com.example.util.WakeSensitivityLevel.BALANCED,
+      alternateKeywords = aliases,
+      requireGreetingPrefix = true
+    )
+    assertTrue(prefixedAlias.matched)
+    assertEquals("Professor", prefixedAlias.nicknameUsed)
+    assertEquals("summarize recursion", prefixedAlias.inlineCommand)
   }
 }

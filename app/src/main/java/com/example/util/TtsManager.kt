@@ -177,12 +177,17 @@ object TtsManager : TextToSpeech.OnInitListener {
         }
     }
 
-    fun speakAnswer(context: Context, text: String, doubtId: Long? = null) {
+    fun speakAnswer(
+        context: Context,
+        text: String,
+        doubtId: Long? = null,
+        forceRestart: Boolean = false
+    ) {
         val cleanText = sanitizeForSpeech(text)
         if (cleanText.isBlank()) return
 
         // If currently active (speaking or paused) for this doubt, tapping Listen/Stop stops it
-        if ((_isSpeaking.value || _isPaused.value) && _currentlySpeakingDoubtId.value == doubtId) {
+        if (!forceRestart && (_isSpeaking.value || _isPaused.value) && _currentlySpeakingDoubtId.value == doubtId) {
             stop()
             return
         }

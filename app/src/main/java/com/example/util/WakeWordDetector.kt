@@ -39,14 +39,47 @@ object WakeWordDetector {
     fun detectWakeNickname(
         transcript: String,
         configuredNickname: String,
-        sensitivity: WakeSensitivityLevel = WakeSensitivityLevel.HIGH
+        sensitivity: WakeSensitivityLevel = WakeSensitivityLevel.HIGH,
+        alternateKeywords: List<String> = emptyList(),
+        requireGreetingPrefix: Boolean = false
     ): WakeWordMatch {
         val rawTrimmed = transcript.trim()
-        val cleanNickname = sanitizeNickname(configuredNickname)
-        if (rawTrimmed.isBlank() || cleanNickname.isBlank()) {
+        if (rawTrimmed.isBlank()) {
             return WakeWordMatch(matched = false, rawTranscript = rawTrimmed)
         }
 
+        val primary = sanitizeNickname(configuredNickname)
+        val keywordsToCheck = buildList {
+            if (primary.isNotBlank()) add(primary)
+            alternateKeywords.forEach { alt ->
+                val cleanAlt = sanitizeNickname(alt)
+                if (cleanAlt.isNotBlank() && none { it.equals(cleanAlt, ignoreCase = true) }) {
+                    add(cleanAlt)
+                }
+            }
+        }
+        if (keywordsToCheck.isEmpty()) {
+            return WakeWordMatch(matched = false, rawTranscript = rawTrimmed)
+        }
+
+        for (keyword in keywordsToCheck) {
+            val match = detectSingleKeyword(
+                rawTrimmed = rawTrimmed,
+                cleanNickname = keyword,
+                sensitivity = sensitivity,
+                requireGreetingPrefix = requireGreetingPrefix
+            )
+            if (match.matched) return match
+        }
+        return WakeWordMatch(matched = false, rawTranscript = rawTrimmed)
+    }
+
+    private fun detectSingleKeyword(
+        rawTrimmed: String,
+        cleanNickname: String,
+        sensitivity: WakeSensitivityLevel,
+        requireGreetingPrefix: Boolean
+    ): WakeWordMatch {
         val nickTokens = normalizeTokens(cleanNickname)
         if (nickTokens.isEmpty()) {
             return WakeWordMatch(matched = false, rawTranscript = rawTrimmed)
@@ -65,10 +98,14 @@ object WakeWordDetector {
         }
         val joinedBase = baseTokens.joinToString("")
 
-        // Build exact & greeting-prefixed candidate sequences
+        // Build candidate sequences (honoring requireGreetingPrefix when strict mode is enabled)
         val candidateSequences = linkedSetOf<List<String>>()
-        candidateSequences.add(nickTokens)
-        candidateSequences.add(baseTokens)
+        if (!requireGreetingPrefix) {
+            candidateSequences.add(nickTokens)
+            candidateSequences.add(baseTokens)
+        } else if (nickTokens.first() in greetingPrefixes) {
+            candidateSequences.add(nickTokens)
+        }
         for (greeting in greetingPrefixes) {
             candidateSequences.add(listOf(greeting) + baseTokens)
         }
@@ -98,8 +135,8 @@ object WakeWordDetector {
                 }
             }
 
-            // In HIGH/BALANCED, allow matching greeting+nickname anywhere, and also exact baseTokens anywhere
-            val allowMidSentence = if (sensitivity == WakeSensitivityLevel.LOW_POWER) {
+            // In HIGH/BALANCED, allow matching anywhere in the utterance (requiring greeting prefix if enabled)
+            val allowMidSentence = if (sensitivity == WakeSensitivityLevel.LOW_POWER || requireGreetingPrefix) {
                 candidate.size >= 2 && candidate.first() in greetingPrefixes
             } else {
                 candidate.isNotEmpty()
@@ -125,13 +162,38 @@ object WakeWordDetector {
             return WakeWordMatch(matched = false, rawTranscript = rawTrimmed)
         }
 
+        // Brand ASR homophone fallback for "DoubtSense" (frequently transcribed by Android STT
+        // as "doubt since", "doubts sense", or "dot sense") in BALANCED / HIGH modes
+        if (joinedBase == "doubtsense") {
+            val brandHomophones = setOf("doubtsince", "doubtssense", "dotsense")
+            for (startIdx in normWords.indices) {
+                val hasGreetingAtStart = normWords[startIdx] in greetingPrefixes
+                if ((requireGreetingPrefix || sensitivity == WakeSensitivityLevel.BALANCED) && !hasGreetingAtStart) continue
+                val bodyStart = if (hasGreetingAtStart) startIdx + 1 else startIdx
+                if (bodyStart >= normWords.size) continue
+                var acc = ""
+                val maxSpan = minOf(normWords.size - 1, bodyStart + 1)
+                for (endIdx in bodyStart..maxSpan) {
+                    acc += normWords[endIdx]
+                    if (acc in brandHomophones) {
+                        val inline = extractRemainingText(rawTrimmed, rawWordsWithBounds[endIdx].endExclusive)
+                        return WakeWordMatch(
+                            matched = true,
+                            nicknameUsed = cleanNickname,
+                            inlineCommand = inline,
+                            rawTranscript = rawTrimmed
+                        )
+                    }
+                }
+            }
+        }
+
         val allowFuzzy = sensitivity == WakeSensitivityLevel.HIGH
 
         // Compound-word / ASR split-join & near-phonetic fallback anywhere in the utterance (BALANCED/HIGH)
-        // Example: nickname "Hey DoubtSense" recognized by Android STT as "hey doubt sense ..."
-        // or "Hey Jarvis" recognized as "hey jarvas ..."
         for (startIdx in normWords.indices) {
             val hasGreetingAtStart = normWords[startIdx] in greetingPrefixes
+            if (requireGreetingPrefix && !hasGreetingAtStart) continue
             val bodyStart = if (hasGreetingAtStart) startIdx + 1 else startIdx
             if (bodyStart >= normWords.size) continue
 
@@ -161,16 +223,43 @@ object WakeWordDetector {
         return WakeWordMatch(matched = false, rawTranscript = rawTrimmed)
     }
 
+    private val bareWakePhrases = setOf(
+        "hello", "hi", "hey", "yo", "wake up", "wakeup", "are you there",
+        "are you listening", "listen", "listen to me", "i have a doubt",
+        "i have a question", "can i ask a question", "can i ask a doubt",
+        "help me", "please listen"
+    )
+
+    /**
+     * Converts conversational wake-only phrases spoken after a nickname (e.g. "Hey DoubtSense,
+     * wake up" or "Hey DoubtSense, I have a doubt") into an empty inline query so the app opens
+     * voice capture for the user's real question instead of treating "wake up" as a query.
+     */
+    fun stripBareWakeFiller(inlineCommand: String): String {
+        val clean = inlineCommand.trim()
+        if (clean.isBlank()) return ""
+        val normalized = normalizeTokens(clean).joinToString(" ")
+        return if (normalized in bareWakePhrases) "" else clean
+    }
+
     /**
      * Evaluates multiple SpeechRecognizer hypotheses and returns the first matching [WakeWordMatch].
      */
     fun detectInCandidates(
         candidates: List<String>,
         configuredNickname: String,
-        sensitivity: WakeSensitivityLevel = WakeSensitivityLevel.HIGH
+        sensitivity: WakeSensitivityLevel = WakeSensitivityLevel.HIGH,
+        alternateKeywords: List<String> = emptyList(),
+        requireGreetingPrefix: Boolean = false
     ): WakeWordMatch? {
         for (candidate in candidates) {
-            val match = detectWakeNickname(candidate, configuredNickname, sensitivity)
+            val match = detectWakeNickname(
+                transcript = candidate,
+                configuredNickname = configuredNickname,
+                sensitivity = sensitivity,
+                alternateKeywords = alternateKeywords,
+                requireGreetingPrefix = requireGreetingPrefix
+            )
             if (match.matched) return match
         }
         return null

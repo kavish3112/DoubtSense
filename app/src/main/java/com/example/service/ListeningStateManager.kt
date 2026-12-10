@@ -13,10 +13,27 @@ import android.provider.Settings
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.example.MainActivity
+import com.example.ai.AdaptiveLearningAgent
+import com.example.ai.AgentAction
+import com.example.ai.AgentDecision
+import com.example.ai.AgentExecutionManager
 import com.example.ai.AnswerEngine
 import com.example.ai.AnswerEngineResult
+import com.example.ai.AssessmentQuestionGenerator
+import com.example.ai.ClassroomInsightEngine
 import com.example.ai.ContextAnalysisService
+import com.example.ai.ConversationAnalysisScope
 import com.example.ai.DoubtAnalysisEngine
+import com.example.ai.HybridDoubtClassifier
+import com.example.ai.LearningGapDetector
+import com.example.ai.LearningGapRecommendation
+import com.example.ai.OfflineKnowledgeBase
+import com.example.ai.OperatingMode
+import com.example.ai.OperatingModeController
+import com.example.ai.UnderstandingCheckPrompt
+import com.example.ai.UnderstandingEvaluation
+import com.example.ai.UnderstandingEvaluator
+import com.example.data.model.StructuredDoubtClassification
 import com.example.audio.LiveVoiceCaptureManager
 import com.example.audio.VoiceCaptureListener
 import com.example.audio.WakeSoundEffectPlayer
@@ -25,8 +42,10 @@ import com.example.data.local.OfflineResponseCache
 import com.example.data.model.ConversationSession
 import com.example.data.model.DoubtItem
 import com.example.data.remote.CloudSyncManager
+import com.example.data.repository.ClassroomRepository
 import com.example.data.repository.DoubtRepository
 import com.example.data.repository.GeminiDoubtDetectionRepository
+import com.example.util.ActiveListeningSessionMode
 import com.example.util.AppPreferencesManager
 import com.example.util.BatteryMonitor
 import com.example.util.DoubtSegmentHighlighter
@@ -34,6 +53,7 @@ import com.example.util.ExportDocumentFormat
 import com.example.util.IdleWakePolicy
 import com.example.util.NotificationHelper
 import com.example.util.ShareHelper
+import com.example.util.SpeechSensitivityPreset
 import com.example.util.ThemeMode
 import com.example.util.TtsManager
 import com.example.util.VibrationHelper
@@ -132,7 +152,8 @@ data class WakeAnswerQueryRequest(
     val query: String,
     val capturedViaVoice: Boolean = true,
     val fromWakeWord: Boolean = false,
-    val fromLockScreen: Boolean = false
+    val fromLockScreen: Boolean = false,
+    val forceSpeakAloud: Boolean = false
 )
 
 enum class VoiceRouteTarget {
@@ -239,6 +260,112 @@ object ListeningStateManager {
     private val _answerMicActive = MutableStateFlow(false)
     val answerMicActive: StateFlow<Boolean> = _answerMicActive.asStateFlow()
 
+    private val _latestClassification = MutableStateFlow<StructuredDoubtClassification?>(null)
+    val latestClassification: StateFlow<StructuredDoubtClassification?> = _latestClassification.asStateFlow()
+
+    private val _latestLearningGap = MutableStateFlow<LearningGapRecommendation?>(null)
+    val latestLearningGap: StateFlow<LearningGapRecommendation?> = _latestLearningGap.asStateFlow()
+
+    private val _latestAgentDecision = MutableStateFlow<AgentDecision?>(null)
+    val latestAgentDecision: StateFlow<AgentDecision?> = _latestAgentDecision.asStateFlow()
+
+    private val _latestInterventionId = MutableStateFlow<Long?>(null)
+    private val _latestInterventionHelpful = MutableStateFlow<Boolean?>(null)
+    val latestInterventionHelpful: StateFlow<Boolean?> = _latestInterventionHelpful.asStateFlow()
+
+    private val _activeUnderstandingPrompt = MutableStateFlow<UnderstandingCheckPrompt?>(null)
+    val activeUnderstandingPrompt: StateFlow<UnderstandingCheckPrompt?> = _activeUnderstandingPrompt.asStateFlow()
+
+    private val _latestAssessmentEvaluation = MutableStateFlow<UnderstandingEvaluation?>(null)
+    val latestAssessmentEvaluation: StateFlow<UnderstandingEvaluation?> = _latestAssessmentEvaluation.asStateFlow()
+
+    fun dismissUnderstandingCheck() {
+        _activeUnderstandingPrompt.value = null
+        _latestAssessmentEvaluation.value = null
+    }
+
+    fun startUnderstandingCheckForLatest() {
+        val doubt = _latestDetectedDoubt.value ?: return
+        val decision = _latestAgentDecision.value
+        val conceptId = decision?.targetConceptId?.ifBlank { null }
+            ?: com.example.ai.KnowledgeGraphManager.matchConceptIds(
+                queryOrTopic = "${doubt.topic} ${doubt.importantConcepts}"
+            ).firstOrNull()
+            ?: LearningGapDetector.normalizeSlug(doubt.topic)
+        val fallbackKws = doubt.importantConcepts.split(",").map { it.trim() }.filter { it.isNotBlank() }
+        _latestAssessmentEvaluation.value = null
+        _activeUnderstandingPrompt.value = AssessmentQuestionGenerator.generateQuestion(
+            conceptId = conceptId,
+            conceptTitle = doubt.topic,
+            subject = doubt.subject,
+            fallbackKeywords = fallbackKws
+        )
+    }
+
+    fun submitUnderstandingResponse(context: Context, learnerResponse: String) {
+        val prompt = _activeUnderstandingPrompt.value ?: return
+        scope.launch {
+            val eval = withContext(Dispatchers.IO) {
+                val db = DoubtDatabase.getInstance(context.applicationContext)
+                UnderstandingEvaluator.evaluateAndPersist(
+                    prompt = prompt,
+                    learnerResponse = learnerResponse,
+                    assessmentDao = db.assessmentDao(),
+                    learningProfileDao = db.learningProfileDao()
+                )
+            }
+            _latestAssessmentEvaluation.value = eval
+        }
+    }
+
+    fun dismissLearningGap() {
+        _latestLearningGap.value = null
+    }
+
+    fun reviewPrerequisiteConcept(gap: LearningGapRecommendation, context: Context) {
+        _latestLearningGap.value = null
+        val prompt = "Please explain ${gap.missingPrerequisiteTitle} clearly as a prerequisite for understanding ${gap.targetConceptTitle}."
+        onUtteranceFinalized(prompt, context, isExplicitQuery = true)
+    }
+
+    fun markLatestInterventionHelpful(context: Context, helpful: Boolean) {
+        _latestInterventionHelpful.value = helpful
+        val rowId = _latestInterventionId.value ?: return
+        scope.launch {
+            runCatching {
+                val dao = DoubtDatabase.getInstance(context.applicationContext).interventionDao()
+                AgentExecutionManager.recordFeedback(rowId, helpful, dao)
+            }
+        }
+    }
+
+    val operatingMode: StateFlow<OperatingMode> = OperatingModeController.activeMode
+    val conversationAnalysisScope: StateFlow<ConversationAnalysisScope> = OperatingModeController.conversationScope
+    val classroomConsentGranted: StateFlow<Boolean> = OperatingModeController.classroomConsentGranted
+    val universalConsentGranted: StateFlow<Boolean> = OperatingModeController.universalConsentGranted
+
+    fun selectOperatingMode(context: Context, mode: OperatingMode) {
+        OperatingModeController.selectMode(context, mode)
+        _statusMessage.value = "Switched to ${mode.displayName}"
+    }
+
+    fun selectConversationScope(context: Context, scope: ConversationAnalysisScope) {
+        OperatingModeController.selectConversationScope(context, scope)
+    }
+
+    fun setClassroomConsentGranted(context: Context, granted: Boolean) {
+        OperatingModeController.setClassroomConsentGranted(context, granted)
+        if (!granted && operatingMode.value == OperatingMode.CLASSROOM_INTELLIGENCE &&
+            _listeningState.value == ListeningState.LISTENING
+        ) {
+            stopListening(context)
+        }
+    }
+
+    fun setUniversalConsentGranted(context: Context, granted: Boolean) {
+        OperatingModeController.setUniversalConsentGranted(context, granted)
+    }
+
     private val _answerLiveTranscript = MutableStateFlow("")
     val answerLiveTranscript: StateFlow<String> = _answerLiveTranscript.asStateFlow()
 
@@ -266,8 +393,72 @@ object ListeningStateManager {
     private var chatCaptureAppContext: Context? = null
     private var chatTranscriptionJob: Job? = null
     private var handsFreeRearmJob: Job? = null
+    private var resumeWakeStandbyJob: Job? = null
+    private var pendingAnswerFallbackJob: Job? = null
+
+    @Volatile
+    private var uiInForeground: Boolean = false
+
+    fun setUiInForeground(active: Boolean) {
+        uiInForeground = active
+    }
+
+    fun isBackgroundServiceNeeded(): Boolean {
+        return _wakeStandbyActive.value ||
+            _answerMicActive.value ||
+            _listeningState.value == ListeningState.LISTENING ||
+            _listeningState.value == ListeningState.PROCESSING
+    }
+
+    @Volatile
+    private var serviceMicHandoffHook: (() -> Unit)? = null
+
+    internal fun registerServiceMicHandoffHook(hook: (() -> Unit)?) {
+        serviceMicHandoffHook = hook
+    }
 
     internal var customAudioTranscriber: (suspend (ByteArray) -> String)? = null
+
+    internal suspend fun transcribeVoiceSnippet(wavBytes: ByteArray): String {
+        return (customAudioTranscriber?.invoke(wavBytes) ?: chatAnswerEngine.transcribeAudio(wavBytes)).trim()
+    }
+
+    private data class WakeInlineResolution(
+        val targetSection: VoiceTargetSection,
+        val query: String,
+        val parsedCommand: VoiceCommand?,
+        val speakAloudImmediately: Boolean = false
+    )
+
+    private fun resolveWakeInlineQueryAndSection(
+        inlineRaw: String,
+        defaultSection: VoiceTargetSection
+    ): WakeInlineResolution {
+        val cleanedInline = WakeWordDetector.stripBareWakeFiller(inlineRaw)
+        if (cleanedInline.isBlank()) {
+            return WakeInlineResolution(defaultSection, "", null)
+        }
+        val directive = VoiceCommandProcessor.parseSectionQueryDirective(cleanedInline)
+        if (directive != null) {
+            return WakeInlineResolution(
+                targetSection = directive.section,
+                query = directive.query,
+                parsedCommand = null,
+                speakAloudImmediately = directive.speakAloudImmediately
+            )
+        }
+        val parsedCommand = VoiceCommandProcessor.parseCommand(cleanedInline)
+        if (parsedCommand != null) {
+            val sec = when (parsedCommand) {
+                VoiceCommand.OPEN_ANSWERS -> VoiceTargetSection.ANSWERS
+                VoiceCommand.OPEN_LIVE_SENSE -> VoiceTargetSection.LIVE_SENSE
+                VoiceCommand.SWITCH_ON_APP -> AppPreferencesManager.preferredVoiceSection.value
+                else -> defaultSection
+            }
+            return WakeInlineResolution(sec, "", parsedCommand)
+        }
+        return WakeInlineResolution(defaultSection, cleanedInline, null)
+    }
 
     internal val chatCaptureListener = object : VoiceCaptureListener {
         override fun onCaptureStarted(modeLabel: String) {
@@ -309,7 +500,7 @@ object ListeningStateManager {
             _audioRms.value = 0f
             val clean = transcript.trim()
             if (clean.isBlank()) {
-                _chatVoiceInputState.value = ChatVoiceInputState.Error("Didn't catch any speech. Tap the mic and speak clearly.")
+                _chatVoiceInputState.value = ChatVoiceInputState.Error("Didn't catch any speech. Say your nickname or tap the mic to try again.")
                 resumeWakeStandbyIfIdle(chatCaptureAppContext)
                 return
             }
@@ -317,29 +508,36 @@ object ListeningStateManager {
             val ctx = chatCaptureAppContext
             if (ctx != null) {
                 val wakeMatch = if (AppPreferencesManager.wakeWordEnabled.value) {
-                    WakeWordDetector.detectWakeNickname(clean, AppPreferencesManager.wakeNickname.value)
+                    AppPreferencesManager.detectConfiguredWake(clean)
                 } else {
                     WakeWordMatch(matched = false, rawTranscript = clean)
                 }
                 if (wakeMatch.matched) {
-                    if (wakeMatch.inlineCommand.isBlank()) {
+                    val strippedInline = WakeWordDetector.stripBareWakeFiller(wakeMatch.inlineCommand)
+                    if (strippedInline.isBlank()) {
                         _wakeActivationBanner.value = WakeActivationState(
                             nickname = wakeMatch.nicknameUsed,
                             inlineCommand = ""
                         )
                         _statusMessage.value = "Awakened by \"${wakeMatch.nicknameUsed}\" — listening for your question..."
                         if (AppPreferencesManager.wakeWordAutoLaunchVoice.value && hasRecordAudioPermission(ctx)) {
-                            getOrCreateChatVoiceCaptureManager(ctx).startCapture(preferDirectAudio = false)
+                            startChatVoiceInput(ctx, forWakeFollowUp = true)
                         } else {
                             resumeWakeStandbyIfIdle(ctx)
                         }
                     } else {
-                        handleWakeLaunchInApp(ctx, wakeMatch.inlineCommand, wakeMatch.nicknameUsed)
+                        handleWakeLaunchInApp(ctx, strippedInline, wakeMatch.nicknameUsed)
                         resumeWakeStandbyIfIdle(ctx)
                     }
                 } else {
-                    onUtteranceFinalized(clean, ctx, isExplicitQuery = true)
-                    resumeWakeStandbyIfIdle(ctx)
+                    val strippedDirect = WakeWordDetector.stripBareWakeFiller(clean)
+                    if (strippedDirect.isBlank() && AppPreferencesManager.wakeWordEnabled.value && hasRecordAudioPermission(ctx)) {
+                        _statusMessage.value = "Listening for your question — speak clearly now..."
+                        startChatVoiceInput(ctx, forWakeFollowUp = true)
+                    } else {
+                        onUtteranceFinalized(clean, ctx, isExplicitQuery = true)
+                        resumeWakeStandbyIfIdle(ctx)
+                    }
                 }
             } else {
                 updateLiveTranscript(clean)
@@ -357,6 +555,7 @@ object ListeningStateManager {
             chatTranscriptionJob = scope.launch {
                 _chatVoiceInputState.value = ChatVoiceInputState.Transcribing
                 _statusMessage.value = "Transcribing hands-free voice question..."
+                var launchedFollowUpCapture = false
                 try {
                     val transcript = (customAudioTranscriber?.invoke(wavBytes) ?: chatAnswerEngine.transcribeAudio(wavBytes)).trim()
                     if (transcript.isBlank()) {
@@ -364,12 +563,23 @@ object ListeningStateManager {
                     } else {
                         _chatVoiceInputState.value = ChatVoiceInputState.Idle
                         val wakeMatch = if (AppPreferencesManager.wakeWordEnabled.value) {
-                            WakeWordDetector.detectWakeNickname(transcript, AppPreferencesManager.wakeNickname.value)
+                            AppPreferencesManager.detectConfiguredWake(transcript)
                         } else {
                             WakeWordMatch(matched = false, rawTranscript = transcript)
                         }
                         if (wakeMatch.matched) {
-                            handleWakeLaunchInApp(ctx, wakeMatch.inlineCommand, wakeMatch.nicknameUsed)
+                            val strippedInline = WakeWordDetector.stripBareWakeFiller(wakeMatch.inlineCommand)
+                            if (strippedInline.isBlank() && AppPreferencesManager.wakeWordAutoLaunchVoice.value && hasRecordAudioPermission(ctx)) {
+                                launchedFollowUpCapture = true
+                                _wakeActivationBanner.value = WakeActivationState(
+                                    nickname = wakeMatch.nicknameUsed,
+                                    inlineCommand = ""
+                                )
+                                _statusMessage.value = "Awakened by \"${wakeMatch.nicknameUsed}\" — listening for your question..."
+                                startChatVoiceInput(ctx, forWakeFollowUp = true)
+                            } else {
+                                handleWakeLaunchInApp(ctx, strippedInline, wakeMatch.nicknameUsed)
+                            }
                         } else {
                             onUtteranceFinalized(transcript, ctx, isExplicitQuery = true)
                         }
@@ -382,7 +592,9 @@ object ListeningStateManager {
                         e.localizedMessage ?: "Could not transcribe voice audio."
                     )
                 } finally {
-                    resumeWakeStandbyIfIdle(ctx)
+                    if (!launchedFollowUpCapture) {
+                        resumeWakeStandbyIfIdle(ctx)
+                    }
                 }
             }
         }
@@ -521,7 +733,8 @@ object ListeningStateManager {
         if (text.isNotBlank()) {
             val liveScore = calculateRealtimeUncertainty(text)
             updateUncertainty(liveScore)
-            _liveTranscriptHighlight.value = if (liveScore >= 0.45f) {
+            val threshold = AppPreferencesManager.doubtHighlightThreshold()
+            _liveTranscriptHighlight.value = if (liveScore >= threshold) {
                 ChatTurnHighlightState.UNCERTAIN_LIVE
             } else {
                 ChatTurnHighlightState.NEUTRAL
@@ -531,9 +744,13 @@ object ListeningStateManager {
         }
     }
 
-    fun classifyTextForChatHighlight(text: String): ChatTurnHighlightState {
+    fun classifyTextForChatHighlight(
+        text: String,
+        sensitivity: Float = AppPreferencesManager.speechDetectionSensitivity.value
+    ): ChatTurnHighlightState {
         if (text.isBlank()) return ChatTurnHighlightState.NEUTRAL
-        return if (calculateRealtimeUncertainty(text) >= 0.45f) {
+        val threshold = AppPreferencesManager.doubtHighlightThreshold(sensitivity)
+        return if (calculateRealtimeUncertainty(text, sensitivity) >= threshold) {
             ChatTurnHighlightState.UNCERTAIN_LIVE
         } else {
             ChatTurnHighlightState.NEUTRAL
@@ -544,7 +761,10 @@ object ListeningStateManager {
         _liveDoubtAlert.value = null
     }
 
-    private fun calculateRealtimeUncertainty(text: String): Float {
+    private fun calculateRealtimeUncertainty(
+        text: String,
+        sensitivity: Float = AppPreferencesManager.speechDetectionSensitivity.value
+    ): Float {
         val lower = text.lowercase()
         var score = 0.12f
         val strongDoubtMarkers = listOf(
@@ -557,6 +777,9 @@ object ListeningStateManager {
             "how", "why", "what", "which", "where", "can you", "is it possible",
             "does it", "is that", "?", "maybe", "i think", "wondering", "suppose", "wait"
         )
+        val subtleTechMarkers = listOf(
+            "unsure", "fuzzy", "difference", "remind me", "stuck on", "not clear"
+        )
 
         for (marker in strongDoubtMarkers) {
             if (lower.contains(marker)) {
@@ -568,6 +791,12 @@ object ListeningStateManager {
             if (lower.contains(marker)) {
                 score += 0.18f
             }
+        }
+        if (sensitivity >= 0.75f &&
+            subtleTechMarkers.any { lower.contains(it) } &&
+            !OfflineKnowledgeBase.isPrivateOrPersonalConversation(text)
+        ) {
+            score += 0.15f
         }
         return score.coerceIn(0.08f, 0.95f)
     }
@@ -596,8 +825,13 @@ object ListeningStateManager {
 
     fun startListening(context: Context) {
         val appCtx = context.applicationContext
+        resumeWakeStandbyJob?.cancel()
         initRepository(appCtx)
         AppPreferencesManager.ensureInitialized(appCtx)
+        if (!OperatingModeController.canStartAmbientListening()) {
+            _statusMessage.value = "Participant consent required before starting live listening in ${OperatingModeController.activeMode.value.displayName}."
+            return
+        }
         if (_activeSessionId.value == null) {
             resetSessionMetrics()
         }
@@ -607,6 +841,7 @@ object ListeningStateManager {
         _answerAudioRms.value = 0f
         _activeMicSection.value = VoiceTargetSection.LIVE_SENSE
         AppPreferencesManager.setPreferredVoiceSection(appCtx, VoiceTargetSection.LIVE_SENSE)
+        AppPreferencesManager.setActiveListeningSessionMode(appCtx, ActiveListeningSessionMode.LIVE_SENSE)
         if (!wasAnswerMic && !_wakeStandbyActive.value && _listeningState.value != ListeningState.LISTENING) {
             WakeSoundEffectPlayer.playStartListeningCue(appCtx)
         }
@@ -658,6 +893,7 @@ object ListeningStateManager {
             if (wasAnswerActive) {
                 WakeSoundEffectPlayer.playStopListeningCue(appCtx)
             }
+            AppPreferencesManager.setActiveListeningSessionMode(appCtx, ActiveListeningSessionMode.WAKE_STANDBY)
             _wakeStandbyActive.value = true
             val standbyIntent = Intent(appCtx, DoubtSenseListeningService::class.java).apply {
                 action = DoubtSenseListeningService.ACTION_START_WAKE_STANDBY
@@ -674,6 +910,7 @@ object ListeningStateManager {
             _statusMessage.value = "Wake standby ($section) active — say \"$nick\" anytime to turn on DoubtSense."
         } else {
             val wasWakeActive = _wakeStandbyActive.value
+            AppPreferencesManager.setActiveListeningSessionMode(appCtx, ActiveListeningSessionMode.NONE)
             _wakeStandbyActive.value = false
             val serviceIntent = Intent(appCtx, DoubtSenseListeningService::class.java).apply {
                 action = NotificationHelper.ACTION_STOP
@@ -687,6 +924,7 @@ object ListeningStateManager {
 
     fun startAnswerSectionListening(context: Context, playStartCue: Boolean = true): Boolean {
         val appCtx = context.applicationContext
+        resumeWakeStandbyJob?.cancel()
         initRepository(appCtx)
         AppPreferencesManager.ensureInitialized(appCtx)
         if (!hasRecordAudioPermission(appCtx)) {
@@ -699,6 +937,7 @@ object ListeningStateManager {
         _audioRms.value = 0f
         _activeMicSection.value = VoiceTargetSection.ANSWERS
         AppPreferencesManager.setPreferredVoiceSection(appCtx, VoiceTargetSection.ANSWERS)
+        AppPreferencesManager.setActiveListeningSessionMode(appCtx, ActiveListeningSessionMode.ANSWERS)
         _answerMicActive.value = true
         if (!wasActive && playStartCue) {
             WakeSoundEffectPlayer.playStartListeningCue(appCtx)
@@ -727,6 +966,7 @@ object ListeningStateManager {
             WakeSoundEffectPlayer.playStopListeningCue(appCtx)
         }
         if (AppPreferencesManager.wakeWordEnabled.value && hasRecordAudioPermission(appCtx)) {
+            AppPreferencesManager.setActiveListeningSessionMode(appCtx, ActiveListeningSessionMode.WAKE_STANDBY)
             _wakeStandbyActive.value = true
             val standbyIntent = Intent(appCtx, DoubtSenseListeningService::class.java).apply {
                 action = DoubtSenseListeningService.ACTION_START_WAKE_STANDBY
@@ -739,6 +979,7 @@ object ListeningStateManager {
                 }
             }
         } else {
+            AppPreferencesManager.setActiveListeningSessionMode(appCtx, ActiveListeningSessionMode.NONE)
             val stopIntent = Intent(appCtx, DoubtSenseListeningService::class.java).apply {
                 action = DoubtSenseListeningService.ACTION_STOP_ANSWER_LISTENING
             }
@@ -800,6 +1041,8 @@ object ListeningStateManager {
     fun consumePendingAnswerQuery(requestId: Long) {
         if (_pendingAnswerQuery.value?.id == requestId) {
             _pendingAnswerQuery.value = null
+            pendingAnswerFallbackJob?.cancel()
+            pendingAnswerFallbackJob = null
         }
     }
 
@@ -845,6 +1088,7 @@ object ListeningStateManager {
         val wasActive = _wakeStandbyActive.value
         _wakeStandbyActive.value = true
         _activeMicSection.value = AppPreferencesManager.preferredVoiceSection.value
+        AppPreferencesManager.setActiveListeningSessionMode(appCtx, ActiveListeningSessionMode.WAKE_STANDBY)
         if (!wasActive && playStartCue) {
             WakeSoundEffectPlayer.playStartListeningCue(appCtx)
         }
@@ -871,6 +1115,7 @@ object ListeningStateManager {
             WakeSoundEffectPlayer.playStopListeningCue(appCtx)
         }
         if (!_answerMicActive.value && _listeningState.value == ListeningState.IDLE) {
+            AppPreferencesManager.setActiveListeningSessionMode(appCtx, ActiveListeningSessionMode.NONE)
             val serviceIntent = Intent(appCtx, DoubtSenseListeningService::class.java).apply {
                 action = DoubtSenseListeningService.ACTION_STOP_WAKE_STANDBY
             }
@@ -887,6 +1132,141 @@ object ListeningStateManager {
 
     fun resetWakeCooldownForTesting() {
         lastWakeTriggerAtMillis = 0L
+    }
+
+    internal fun setWakeStandbyActiveFromService(active: Boolean) {
+        _wakeStandbyActive.value = active
+    }
+
+    internal fun onLiveSenseStickyRestored(context: Context) {
+        val appCtx = context.applicationContext
+        AppPreferencesManager.ensureInitialized(appCtx)
+        initRepository(appCtx)
+        _answerMicActive.value = false
+        _activeMicSection.value = VoiceTargetSection.LIVE_SENSE
+        _listeningState.value = ListeningState.LISTENING
+        _statusMessage.value = "Live Sense foreground listening active — works when minimized or locked."
+    }
+
+    internal fun onNotificationStoppedByService(context: Context) {
+        val appCtx = context.applicationContext
+        AppPreferencesManager.setActiveListeningSessionMode(appCtx, ActiveListeningSessionMode.NONE)
+        _wakeStandbyActive.value = false
+        _answerMicActive.value = false
+        _answerLiveTranscript.value = ""
+        _answerAudioRms.value = 0f
+        _listeningState.value = ListeningState.IDLE
+        _audioRms.value = 0f
+        updateUncertainty(0f, "Microphone Idle")
+        finalizeCurrentSession(appCtx)
+        _statusMessage.value = "Listening stopped."
+    }
+
+    internal fun onWakeStandbyStickyRestored(context: Context) {
+        val appCtx = context.applicationContext
+        AppPreferencesManager.ensureInitialized(appCtx)
+        initRepository(appCtx)
+        _wakeStandbyActive.value = true
+        _activeMicSection.value = AppPreferencesManager.preferredVoiceSection.value
+        val nick = AppPreferencesManager.wakeNickname.value
+        val section = AppPreferencesManager.preferredVoiceSection.value.label
+        _statusMessage.value = "Wake standby ($section) active — say \"$nick\" anytime."
+    }
+
+    internal fun onTaskRemovedKeepStandby(context: Context) {
+        val appCtx = context.applicationContext
+        uiInForeground = false
+        if (AppPreferencesManager.wakeWordEnabled.value && hasRecordAudioPermission(appCtx)) {
+            _wakeStandbyActive.value = true
+        }
+    }
+
+    fun resumeWakeStandbyAfterBoot(context: Context): Boolean {
+        val appCtx = context.applicationContext
+        AppPreferencesManager.ensureInitialized(appCtx)
+        initRepository(appCtx)
+        if (!AppPreferencesManager.wakeWordEnabled.value || !hasRecordAudioPermission(appCtx)) {
+            return false
+        }
+        val started = runCatching {
+            val serviceIntent = Intent(appCtx, DoubtSenseListeningService::class.java).apply {
+                action = DoubtSenseListeningService.ACTION_START_WAKE_STANDBY
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                appCtx.startForegroundService(serviceIntent)
+            } else {
+                appCtx.startService(serviceIntent)
+            }
+            true
+        }.getOrDefault(false)
+
+        return if (started) {
+            _wakeStandbyActive.value = true
+            _activeMicSection.value = AppPreferencesManager.preferredVoiceSection.value
+            true
+        } else {
+            _wakeStandbyActive.value = false
+            NotificationHelper.showWakeResumePromptNotification(
+                context = appCtx,
+                nickname = AppPreferencesManager.wakeNickname.value
+            )
+            false
+        }
+    }
+
+    internal fun startServiceWakeFollowUp(context: Context, section: VoiceTargetSection) {
+        val appCtx = context.applicationContext
+        initRepository(appCtx)
+        val serviceIntent = Intent(appCtx, DoubtSenseListeningService::class.java).apply {
+            action = DoubtSenseListeningService.ACTION_START_WAKE_FOLLOWUP
+            putExtra(DoubtSenseListeningService.EXTRA_TARGET_SECTION, section.name)
+        }
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                appCtx.startForegroundService(serviceIntent)
+            } else {
+                appCtx.startService(serviceIntent)
+            }
+        }.onFailure { err ->
+            Log.w(TAG, "Follow-up FGS start fell back to in-process capture: ${err.message}")
+            startChatVoiceInput(appCtx, forWakeFollowUp = true)
+        }
+    }
+
+    internal fun handleWakeFollowUpUtterance(
+        utterance: String,
+        context: Context,
+        section: VoiceTargetSection = AppPreferencesManager.preferredVoiceSection.value
+    ): Boolean {
+        val appCtx = context.applicationContext
+        AppPreferencesManager.ensureInitialized(appCtx)
+        val raw = utterance.trim()
+        if (raw.isBlank()) return false
+
+        val afterWakeStrip = if (AppPreferencesManager.wakeWordEnabled.value) {
+            val match = AppPreferencesManager.detectConfiguredWake(raw)
+            if (match.matched) match.inlineCommand else raw
+        } else {
+            raw
+        }
+        val cleaned = WakeWordDetector.stripBareWakeFiller(afterWakeStrip)
+        if (cleaned.isBlank()) {
+            _statusMessage.value = "Awakened — go ahead and ask your doubt aloud..."
+            return false
+        }
+
+        val cmd = VoiceCommandProcessor.parseCommand(cleaned)
+        if (cmd != null) {
+            executeVoiceCommand(cmd, appCtx, fromWakeWord = true)
+            return true
+        }
+
+        if (section == VoiceTargetSection.ANSWERS) {
+            onAnswerSectionUtteranceFinalized(cleaned, appCtx)
+        } else {
+            onUtteranceFinalized(cleaned, appCtx, isExplicitQuery = true)
+        }
+        return true
     }
 
     internal fun onWakePausedByService(context: Context? = null) {
@@ -928,28 +1308,49 @@ object ListeningStateManager {
         }
     }
 
-    private fun pauseWakeServiceForMicHandoff(context: Context) {
+    internal fun pauseWakeServiceForMicHandoff(context: Context) {
         val appCtx = context.applicationContext
+        resumeWakeStandbyJob?.cancel()
+        serviceMicHandoffHook?.invoke()
         val serviceIntent = Intent(appCtx, DoubtSenseListeningService::class.java).apply {
             action = DoubtSenseListeningService.ACTION_PAUSE_SILENT
         }
         runCatching { appCtx.startService(serviceIntent) }
     }
 
-    private fun resumeWakeStandbyIfIdle(context: Context?) {
+    internal fun resumeWakeStandbyIfIdle(context: Context?) {
         val appCtx = context?.applicationContext ?: return
-        if (
-            (AppPreferencesManager.wakeWordEnabled.value && _wakeStandbyActive.value || _answerMicActive.value) &&
-            !_handsFreeVoiceMode.value &&
-            _listeningState.value == ListeningState.IDLE &&
-            _chatVoiceInputState.value !is ChatVoiceInputState.Recording &&
-            _chatVoiceInputState.value !is ChatVoiceInputState.Transcribing &&
-            hasRecordAudioPermission(appCtx)
-        ) {
-            val serviceIntent = Intent(appCtx, DoubtSenseListeningService::class.java).apply {
-                action = DoubtSenseListeningService.ACTION_RESUME_SILENT
+        resumeWakeStandbyJob?.cancel()
+        fun shouldResumeNow(): Boolean {
+            val hasActiveSession = _listeningState.value == ListeningState.LISTENING ||
+                (AppPreferencesManager.wakeWordEnabled.value && _wakeStandbyActive.value) ||
+                _answerMicActive.value
+            return hasActiveSession &&
+                !_isAnalyzing.value &&
+                !_handsFreeVoiceMode.value &&
+                _chatVoiceInputState.value !is ChatVoiceInputState.Recording &&
+                _chatVoiceInputState.value !is ChatVoiceInputState.Transcribing &&
+                hasRecordAudioPermission(appCtx)
+        }
+        fun dispatchResume() {
+            if (shouldResumeNow()) {
+                val serviceIntent = Intent(appCtx, DoubtSenseListeningService::class.java).apply {
+                    action = DoubtSenseListeningService.ACTION_RESUME_SILENT
+                }
+                runCatching { appCtx.startService(serviceIntent) }
             }
-            runCatching { appCtx.startService(serviceIntent) }
+        }
+        if (TtsManager.isSpeaking.value || TtsManager.isPaused.value) {
+            resumeWakeStandbyJob = scope.launch {
+                var waits = 0
+                while ((TtsManager.isSpeaking.value || TtsManager.isPaused.value) && waits < 120) {
+                    delay(350L)
+                    waits++
+                }
+                dispatchResume()
+            }
+        } else {
+            dispatchResume()
         }
     }
 
@@ -985,10 +1386,8 @@ object ListeningStateManager {
         if (isPartial && !policy.scanPartialResults) {
             return false
         }
-        val configuredNickname = AppPreferencesManager.wakeNickname.value
-        val match = WakeWordDetector.detectInCandidates(
+        val match = AppPreferencesManager.detectConfiguredWakeInCandidates(
             candidates = cleanCandidates,
-            configuredNickname = configuredNickname,
             sensitivity = policy.effectiveSensitivity
         ) ?: return false
 
@@ -1015,7 +1414,7 @@ object ListeningStateManager {
         AppPreferencesManager.ensureInitialized(context)
         val nickname = AppPreferencesManager.wakeNickname.value
         val phrase = spokenPhrase?.takeIf { it.isNotBlank() } ?: "Hey $nickname"
-        val match = WakeWordDetector.detectWakeNickname(phrase, nickname).let { detected ->
+        val match = AppPreferencesManager.detectConfiguredWake(phrase).let { detected ->
             if (detected.matched) detected
             else WakeWordMatch(matched = true, nicknameUsed = nickname, inlineCommand = "", rawTranscript = phrase)
         }
@@ -1027,28 +1426,32 @@ object ListeningStateManager {
     fun onWakeNicknameTriggered(context: Context, match: WakeWordMatch) {
         val appCtx = context.applicationContext
         AppPreferencesManager.ensureInitialized(appCtx)
+        TtsManager.stop()
         WakeSoundEffectPlayer.playWakeActivatedCue(appCtx)
 
-        val directive = VoiceCommandProcessor.parseSectionQueryDirective(match.inlineCommand)
-        val parsedCommand = if (directive == null) VoiceCommandProcessor.parseCommand(match.inlineCommand) else null
-
-        val targetSection = when {
-            directive != null -> directive.section
-            parsedCommand == VoiceCommand.OPEN_ANSWERS -> VoiceTargetSection.ANSWERS
-            parsedCommand == VoiceCommand.OPEN_LIVE_SENSE -> VoiceTargetSection.LIVE_SENSE
-            _answerMicActive.value -> VoiceTargetSection.ANSWERS
-            else -> AppPreferencesManager.preferredVoiceSection.value
+        val defaultSection = if (_answerMicActive.value) {
+            VoiceTargetSection.ANSWERS
+        } else {
+            AppPreferencesManager.preferredVoiceSection.value
+        }
+        val resolution = resolveWakeInlineQueryAndSection(
+            inlineRaw = match.inlineCommand,
+            defaultSection = defaultSection
+        )
+        val targetSection = resolution.targetSection
+        val resolvedQuery = resolution.query
+        val parsedCommand = resolution.parsedCommand
+        val rawCommandForLaunch = if (parsedCommand != null || resolvedQuery.isBlank()) {
+            WakeWordDetector.stripBareWakeFiller(match.inlineCommand)
+        } else {
+            match.inlineCommand
         }
 
-        val resolvedQuery = when {
-            directive != null -> directive.query
-            parsedCommand != null -> ""
-            else -> match.inlineCommand.trim()
-        }
-
+        val isSilentStopCommand = parsedCommand == VoiceCommand.STOP_LISTENING ||
+            parsedCommand == VoiceCommand.STOP_SPEAKING
         val lockedOrScreenOff = isDeviceLocked(appCtx)
         val allowLockWake = AppPreferencesManager.lockScreenAccessEnabled.value
-        if (lockedOrScreenOff && allowLockWake) {
+        if (!isSilentStopCommand && lockedOrScreenOff && allowLockWake) {
             wakeScreenIfLocked(appCtx)
         }
 
@@ -1063,65 +1466,171 @@ object ListeningStateManager {
             putExtra(MainActivity.EXTRA_WAKE_FROM_LOCKED, lockedOrScreenOff)
         }
 
-        // Bring DoubtSense to the foreground (including over lock screen when enabled)
-        val launchedViaPendingIntent = runCatching {
-            @Suppress("DEPRECATION")
-            val pendingIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                val options = ActivityOptions.makeBasic().apply {
-                    setPendingIntentCreatorBackgroundActivityStartMode(
-                        ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
-                    )
-                }
-                PendingIntent.getActivity(
-                    appCtx,
-                    NotificationHelper.NOTIFICATION_WAKE_WORD_ID,
-                    launchIntent,
-                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-                    options.toBundle()
-                )
-            } else {
-                PendingIntent.getActivity(
-                    appCtx,
-                    NotificationHelper.NOTIFICATION_WAKE_WORD_ID,
-                    launchIntent,
-                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-                )
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+        // Bring DoubtSense to the foreground when permitted (including over lock screen when enabled)
+        val shouldAttemptActivityLaunch = !isSilentStopCommand && (!lockedOrScreenOff || allowLockWake)
+        val launchedViaPendingIntent = if (shouldAttemptActivityLaunch) {
+            runCatching {
                 @Suppress("DEPRECATION")
-                val sendOptions = ActivityOptions.makeBasic().apply {
-                    setPendingIntentBackgroundActivityStartMode(
-                        ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
+                val pendingIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    val options = ActivityOptions.makeBasic().apply {
+                        setPendingIntentCreatorBackgroundActivityStartMode(
+                            ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
+                        )
+                    }
+                    PendingIntent.getActivity(
+                        appCtx,
+                        NotificationHelper.NOTIFICATION_WAKE_WORD_ID,
+                        launchIntent,
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                        options.toBundle()
+                    )
+                } else {
+                    PendingIntent.getActivity(
+                        appCtx,
+                        NotificationHelper.NOTIFICATION_WAKE_WORD_ID,
+                        launchIntent,
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
                     )
                 }
-                pendingIntent.send(appCtx, 0, null, null, null, null, sendOptions.toBundle())
-            } else {
-                pendingIntent.send()
-            }
-            true
-        }.getOrDefault(false)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    @Suppress("DEPRECATION")
+                    val sendOptions = ActivityOptions.makeBasic().apply {
+                        setPendingIntentBackgroundActivityStartMode(
+                            ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
+                        )
+                    }
+                    pendingIntent.send(appCtx, 0, null, null, null, null, sendOptions.toBundle())
+                } else {
+                    pendingIntent.send()
+                }
+                true
+            }.getOrDefault(false)
+        } else {
+            false
+        }
 
-        if (!launchedViaPendingIntent) {
+        if (shouldAttemptActivityLaunch && !launchedViaPendingIntent) {
             runCatching { appCtx.startActivity(launchIntent) }
         }
 
-        NotificationHelper.showWakeWordActivatedNotification(
-            context = appCtx,
-            nickname = match.nicknameUsed,
-            inlineCommand = resolvedQuery.ifBlank { match.inlineCommand },
-            launchIntent = launchIntent,
-            targetSection = targetSection,
-            useFullScreenIntent = lockedOrScreenOff && allowLockWake
-        )
+        if (!isSilentStopCommand) {
+            val notificationInlineSummary = resolvedQuery.ifBlank {
+                parsedCommand?.description.orEmpty()
+            }
+            NotificationHelper.showWakeWordActivatedNotification(
+                context = appCtx,
+                nickname = match.nicknameUsed,
+                inlineCommand = notificationInlineSummary,
+                launchIntent = launchIntent,
+                targetSection = targetSection,
+                useFullScreenIntent = lockedOrScreenOff && allowLockWake
+            )
+        }
 
         handleWakeLaunchInApp(
             context = appCtx,
             inlineCommand = resolvedQuery,
             nickname = match.nicknameUsed,
             targetSection = targetSection,
-            rawInlineCommand = match.inlineCommand,
-            fromLockScreen = lockedOrScreenOff
+            rawInlineCommand = rawCommandForLaunch,
+            fromLockScreen = lockedOrScreenOff,
+            forceSpeakAloud = resolution.speakAloudImmediately
         )
+    }
+
+    private fun schedulePendingAnswerFallbackIfUnconsumed(
+        appCtx: Context,
+        request: WakeAnswerQueryRequest
+    ) {
+        pendingAnswerFallbackJob?.cancel()
+        pendingAnswerFallbackJob = scope.launch {
+            delay(1_200L)
+            if (_pendingAnswerQuery.value?.id != request.id) return@launch
+            _pendingAnswerQuery.value = null
+            try {
+                val mergedContext = _conversationHistory.value.takeLast(4)
+                val result = chatAnswerEngine.generateStreamingAnswer(
+                    query = request.query,
+                    conversationContext = mergedContext,
+                    factCheckingMode = _factCheckingMode.value,
+                    capturedViaVoice = request.capturedViaVoice,
+                    responseLanguage = AppPreferencesManager.aiResponseLanguage.value,
+                    explanationDepth = AppPreferencesManager.explanationDepth.value,
+                    aiPersonaPrompt = AppPreferencesManager.activePersonaInstruction(),
+                    onPartialText = {}
+                )
+                val (rowId, savedItem) = withContext(Dispatchers.IO) {
+                    val repo = getRepository(appCtx)
+                    val sessionId = repo.saveSession(
+                        ConversationSession(
+                            startTime = result.timestamp,
+                            endTime = System.currentTimeMillis(),
+                            title = result.topic,
+                            category = result.subject,
+                            customTag = result.customTag,
+                            transcriptJson = ConversationSession.encodeTranscriptTurns(
+                                listOf("Question: ${result.query}", "Answer: ${result.quickAnswer}")
+                            ),
+                            transcriptPreview = result.query,
+                            averageDoubtIntensity = result.confidence,
+                            peakDoubtIntensity = result.confidence,
+                            doubtCount = 1,
+                            summary = result.quickAnswer.take(120)
+                        )
+                    )
+                    val item = result.toDoubtItem(conversationalContext = "Wake Voice Query")
+                        .copy(sessionId = sessionId)
+                    val insertedId = repo.saveDoubt(item)
+                    val saved = item.copy(id = insertedId)
+                    OfflineResponseCache.cacheResult(appCtx, result.copy(doubtId = insertedId))
+                    insertedId to saved
+                }
+                _latestDetectedDoubt.value = savedItem
+                _statusMessage.value = "Answered \"${savedItem.topic}\": ${savedItem.quickAnswer}"
+                val locked = isDeviceLocked(appCtx)
+                val isMinimizedOrLocked = locked || !uiInForeground
+                if (AppPreferencesManager.notifySummaries.value) {
+                    if (isMinimizedOrLocked) {
+                        NotificationHelper.showLockScreenDoubtPromptNotification(
+                            context = appCtx,
+                            doubtId = rowId,
+                            topic = savedItem.topic,
+                            quickAnswer = savedItem.quickAnswer,
+                            doubtSnippet = savedItem.doubtSnippet,
+                            isDeviceLocked = locked
+                        )
+                    } else {
+                        NotificationHelper.showDoubtAnswerNotification(
+                            context = appCtx,
+                            doubtId = rowId,
+                            topic = savedItem.topic,
+                            quickAnswer = savedItem.quickAnswer,
+                            doubtSnippet = savedItem.doubtSnippet
+                        )
+                    }
+                }
+                VibrationHelper.vibrateDoubtDetected(appCtx)
+                if (request.forceSpeakAloud || (!isMinimizedOrLocked && _autoReadAloud.value)) {
+                    TtsManager.speakAnswer(
+                        appCtx,
+                        "${savedItem.topic}. ${savedItem.quickAnswer}",
+                        rowId
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Background fallback AnswerEngine query failed", e)
+                _statusMessage.value = "Could not answer voice question: ${e.localizedMessage ?: "Error"}"
+            } finally {
+                if ((AppPreferencesManager.wakeWordEnabled.value && _wakeStandbyActive.value) ||
+                    _answerMicActive.value ||
+                    _listeningState.value == ListeningState.LISTENING
+                ) {
+                    resumeWakeStandbyIfIdle(appCtx)
+                }
+            }
+        }
     }
 
     fun handleWakeLaunchInApp(
@@ -1130,22 +1639,28 @@ object ListeningStateManager {
         nickname: String,
         targetSection: VoiceTargetSection = AppPreferencesManager.preferredVoiceSection.value,
         rawInlineCommand: String = inlineCommand,
-        fromLockScreen: Boolean = isDeviceLocked(context)
+        fromLockScreen: Boolean = isDeviceLocked(context),
+        forceSpeakAloud: Boolean = false
     ) {
         val appCtx = context.applicationContext
         val cleanNick = nickname.ifBlank { AppPreferencesManager.wakeNickname.value }
-        val cleanCommand = inlineCommand.trim()
+        val cleanCommand = WakeWordDetector.stripBareWakeFiller(inlineCommand)
 
-        // Execute non-section voice commands if spoken directly with the nickname (e.g. "Hey Nova, dark mode")
+        // Execute voice commands & spoken comments when called with the nickname (e.g. "Hey Nova, dark mode" or "Hey Nova, switch on")
         val directCmd = VoiceCommandProcessor.parseCommand(rawInlineCommand.trim())
         if (directCmd != null &&
             directCmd != VoiceCommand.OPEN_ANSWERS &&
             directCmd != VoiceCommand.OPEN_LIVE_SENSE
         ) {
+            val resolvedCmdSection = if (directCmd == VoiceCommand.SWITCH_ON_APP) {
+                AppPreferencesManager.preferredVoiceSection.value
+            } else {
+                targetSection
+            }
             _wakeActivationBanner.value = WakeActivationState(
                 nickname = cleanNick,
                 inlineCommand = rawInlineCommand.trim(),
-                targetSection = targetSection,
+                targetSection = resolvedCmdSection,
                 fromLockScreen = fromLockScreen
             )
             executeVoiceCommand(directCmd, appCtx, fromWakeWord = true)
@@ -1184,55 +1699,103 @@ object ListeningStateManager {
 
         if (resolvedSection == VoiceTargetSection.ANSWERS) {
             if (cleanCommand.isNotBlank()) {
+                if (_wakeStandbyActive.value) {
+                    pauseWakeServiceForMicHandoff(appCtx)
+                }
                 _statusMessage.value = "Awakened \"$cleanNick\" in Answers • Asking: \"$cleanCommand\""
-                _pendingAnswerQuery.value = WakeAnswerQueryRequest(
+                val req = WakeAnswerQueryRequest(
                     id = requestIdGenerator.getAndIncrement(),
                     query = cleanCommand,
                     capturedViaVoice = true,
                     fromWakeWord = true,
-                    fromLockScreen = fromLockScreen
+                    fromLockScreen = fromLockScreen,
+                    forceSpeakAloud = forceSpeakAloud
                 )
+                _pendingAnswerQuery.value = req
+                schedulePendingAnswerFallbackIfUnconsumed(appCtx, req)
             } else {
                 _statusMessage.value = "Awakened \"$cleanNick\" in Answers — listening for your doubt..."
-                if (AppPreferencesManager.wakeWordAutoLaunchVoice.value && hasRecordAudioPermission(appCtx)) {
+                if ((directCmd == VoiceCommand.OPEN_ANSWERS || AppPreferencesManager.wakeWordAutoLaunchVoice.value) &&
+                    hasRecordAudioPermission(appCtx)
+                ) {
                     startAnswerSectionListening(appCtx, playStartCue = false)
                 }
             }
         } else {
-            if (cleanCommand.isNotBlank()) {
+            if (directCmd == VoiceCommand.OPEN_LIVE_SENSE) {
+                switchActiveVoiceSection(appCtx, VoiceTargetSection.LIVE_SENSE, startMicNow = true)
+                _statusMessage.value = "Switched on Live Sense via \"$cleanNick\""
+            } else if (cleanCommand.isNotBlank()) {
+                if (_wakeStandbyActive.value) {
+                    pauseWakeServiceForMicHandoff(appCtx)
+                }
                 _statusMessage.value = "Awakened by \"$cleanNick\" • Answering: \"$cleanCommand\""
-                onUtteranceFinalized(cleanCommand, appCtx, isExplicitQuery = true)
+                onUtteranceFinalized(
+                    utterance = cleanCommand,
+                    context = appCtx,
+                    isExplicitQuery = true,
+                    forceSpeakAloud = forceSpeakAloud
+                )
             } else {
                 _statusMessage.value = "Awakened by \"$cleanNick\" — listening for your question..."
                 if (AppPreferencesManager.wakeWordAutoLaunchVoice.value && hasRecordAudioPermission(appCtx)) {
-                    if (fromLockScreen && AppPreferencesManager.lockScreenAccessEnabled.value) {
-                        startListening(appCtx)
+                    val useHeadlessServiceCapture = (fromLockScreen && AppPreferencesManager.lockScreenAccessEnabled.value) ||
+                        (!uiInForeground && _wakeStandbyActive.value)
+                    if (useHeadlessServiceCapture) {
+                        startServiceWakeFollowUp(appCtx, resolvedSection)
                     } else {
-                        startChatVoiceInput(appCtx)
+                        pauseWakeServiceForMicHandoff(appCtx)
+                        startChatVoiceInput(appCtx, forWakeFollowUp = true)
                     }
                 }
             }
         }
     }
 
-    fun onAnswerSectionUtteranceFinalized(utterance: String, context: Context) {
-        val clean = utterance.trim()
-        if (clean.isBlank()) return
+    fun onAnswerSectionUtteranceFinalized(
+        utterance: String,
+        context: Context,
+        forceSpeakAloud: Boolean = false
+    ) {
+        val rawClean = utterance.trim()
+        if (rawClean.isBlank()) return
         val appCtx = context.applicationContext
+
+        val clean = run {
+            val wakeMatch = AppPreferencesManager.detectConfiguredWake(rawClean)
+            if (wakeMatch.matched) {
+                val stripped = WakeWordDetector.stripBareWakeFiller(wakeMatch.inlineCommand)
+                if (stripped.isBlank()) {
+                    _statusMessage.value = "Listening in Answers — speak your doubt aloud..."
+                    return
+                }
+                stripped
+            } else {
+                WakeWordDetector.stripBareWakeFiller(rawClean).ifBlank { return }
+            }
+        }
 
         val directive = VoiceCommandProcessor.parseSectionQueryDirective(clean)
         if (directive != null) {
             if (directive.section == VoiceTargetSection.LIVE_SENSE) {
                 switchActiveVoiceSection(appCtx, VoiceTargetSection.LIVE_SENSE, startMicNow = true)
-                onUtteranceFinalized(directive.query, appCtx, isExplicitQuery = true)
+                onUtteranceFinalized(
+                    utterance = directive.query,
+                    context = appCtx,
+                    isExplicitQuery = true,
+                    forceSpeakAloud = directive.speakAloudImmediately || forceSpeakAloud
+                )
             } else {
-                _pendingAnswerQuery.value = WakeAnswerQueryRequest(
+                val req = WakeAnswerQueryRequest(
                     id = requestIdGenerator.getAndIncrement(),
                     query = directive.query,
                     capturedViaVoice = true,
                     fromWakeWord = false,
-                    fromLockScreen = isDeviceLocked(appCtx)
+                    fromLockScreen = isDeviceLocked(appCtx),
+                    forceSpeakAloud = directive.speakAloudImmediately || forceSpeakAloud
                 )
+                _pendingAnswerQuery.value = req
+                schedulePendingAnswerFallbackIfUnconsumed(appCtx, req)
             }
             return
         }
@@ -1257,13 +1820,16 @@ object ListeningStateManager {
             runCatching { appCtx.startActivity(launchIntent) }
         }
 
-        _pendingAnswerQuery.value = WakeAnswerQueryRequest(
+        val req = WakeAnswerQueryRequest(
             id = requestIdGenerator.getAndIncrement(),
             query = clean,
             capturedViaVoice = true,
             fromWakeWord = false,
-            fromLockScreen = locked
+            fromLockScreen = locked,
+            forceSpeakAloud = forceSpeakAloud
         )
+        _pendingAnswerQuery.value = req
+        schedulePendingAnswerFallbackIfUnconsumed(appCtx, req)
     }
 
     fun executeVoiceCommand(
@@ -1272,6 +1838,7 @@ object ListeningStateManager {
         fromWakeWord: Boolean = false
     ): Boolean {
         val appCtx = context.applicationContext
+        AppPreferencesManager.ensureInitialized(appCtx)
         when (command) {
             VoiceCommand.SWITCH_TO_DARK_MODE -> AppPreferencesManager.setThemeMode(appCtx, ThemeMode.DARK)
             VoiceCommand.SWITCH_TO_LIGHT_MODE -> AppPreferencesManager.setThemeMode(appCtx, ThemeMode.LIGHT)
@@ -1305,6 +1872,10 @@ object ListeningStateManager {
                 }
                 return true
             }
+            VoiceCommand.SWITCH_ON_APP -> {
+                val target = AppPreferencesManager.preferredVoiceSection.value
+                switchActiveVoiceSection(appCtx, target, startMicNow = true)
+            }
             VoiceCommand.OPEN_LIVE_SENSE -> switchActiveVoiceSection(appCtx, VoiceTargetSection.LIVE_SENSE, startMicNow = true)
             VoiceCommand.OPEN_ANSWERS -> switchActiveVoiceSection(appCtx, VoiceTargetSection.ANSWERS, startMicNow = true)
             VoiceCommand.OPEN_HISTORY -> {
@@ -1327,6 +1898,80 @@ object ListeningStateManager {
                 } else {
                     stopWakeWordStandby(appCtx)
                 }
+            }
+            VoiceCommand.READ_LAST_ANSWER -> {
+                val currentLatest = _latestDetectedDoubt.value
+                if (currentLatest != null) {
+                    TtsManager.speakAnswer(
+                        appCtx,
+                        "${currentLatest.topic}. ${currentLatest.quickAnswer}",
+                        currentLatest.id
+                    )
+                    _statusMessage.value = "Reading aloud: ${currentLatest.topic}"
+                } else {
+                    scope.launch(Dispatchers.IO) {
+                        val savedLatest = runCatching { getRepository(appCtx).getAllDoubtsOnce().firstOrNull() }.getOrNull()
+                        withContext(Dispatchers.Main) {
+                            if (savedLatest != null) {
+                                _latestDetectedDoubt.value = savedLatest
+                                TtsManager.speakAnswer(
+                                    appCtx,
+                                    "${savedLatest.topic}. ${savedLatest.quickAnswer}",
+                                    savedLatest.id
+                                )
+                                _statusMessage.value = "Reading aloud: ${savedLatest.topic}"
+                            } else {
+                                _statusMessage.value = "No saved doubt answer available to read aloud yet."
+                            }
+                        }
+                    }
+                    return true
+                }
+            }
+            VoiceCommand.STOP_SPEAKING -> {
+                TtsManager.stop()
+            }
+            VoiceCommand.ENABLE_AUTO_READ -> {
+                setAutoReadAloud(true)
+            }
+            VoiceCommand.DISABLE_AUTO_READ -> {
+                setAutoReadAloud(false)
+                TtsManager.stop()
+            }
+            VoiceCommand.ENABLE_FACT_CHECK -> {
+                setFactCheckingMode(true)
+            }
+            VoiceCommand.DISABLE_FACT_CHECK -> {
+                setFactCheckingMode(false)
+            }
+            VoiceCommand.MODE_PERSONAL -> {
+                selectOperatingMode(appCtx, OperatingMode.PERSONAL_LEARNING)
+            }
+            VoiceCommand.MODE_UNIVERSAL -> {
+                selectOperatingMode(appCtx, OperatingMode.UNIVERSAL_CONVERSATION)
+            }
+            VoiceCommand.MODE_CLASSROOM -> {
+                selectOperatingMode(appCtx, OperatingMode.CLASSROOM_INTELLIGENCE)
+            }
+            VoiceCommand.SENSITIVITY_HIGH -> {
+                AppPreferencesManager.setSpeechSensitivityPreset(appCtx, SpeechSensitivityPreset.HIGH)
+                refreshWakePowerPolicy(appCtx)
+            }
+            VoiceCommand.SENSITIVITY_BALANCED -> {
+                AppPreferencesManager.setSpeechSensitivityPreset(appCtx, SpeechSensitivityPreset.BALANCED)
+                refreshWakePowerPolicy(appCtx)
+            }
+            VoiceCommand.SENSITIVITY_FOCUSED -> {
+                AppPreferencesManager.setSpeechSensitivityPreset(appCtx, SpeechSensitivityPreset.FOCUSED)
+                refreshWakePowerPolicy(appCtx)
+            }
+        }
+        if (command == VoiceCommand.SWITCH_ON_APP ||
+            command == VoiceCommand.OPEN_LIVE_SENSE ||
+            command == VoiceCommand.OPEN_ANSWERS
+        ) {
+            if (_listeningState.value == ListeningState.IDLE && !_answerMicActive.value) {
+                return true
             }
         }
         _statusMessage.value = "Voice command executed: ${command.description}"
@@ -1402,11 +2047,12 @@ object ListeningStateManager {
         }
     }
 
-    fun startChatVoiceInput(context: Context) {
+    fun startChatVoiceInput(context: Context, forWakeFollowUp: Boolean = false) {
         val appCtx = context.applicationContext
         chatCaptureAppContext = appCtx
         initRepository(appCtx)
         handsFreeRearmJob?.cancel()
+        resumeWakeStandbyJob?.cancel()
 
         if (!hasRecordAudioPermission(appCtx)) {
             _handsFreeVoiceMode.value = false
@@ -1414,13 +2060,18 @@ object ListeningStateManager {
             return
         }
 
+        TtsManager.stop()
         if (_listeningState.value == ListeningState.LISTENING) {
             pauseListening(appCtx)
-        } else if (_wakeStandbyActive.value) {
+        } else if (_wakeStandbyActive.value || AppPreferencesManager.wakeWordEnabled.value) {
             pauseWakeServiceForMicHandoff(appCtx)
         }
 
-        getOrCreateChatVoiceCaptureManager(appCtx).startCapture(preferDirectAudio = false)
+        getOrCreateChatVoiceCaptureManager(appCtx).startCapture(
+            preferDirectAudio = false,
+            autoStopOnSilence = true,
+            forWakeFollowUp = forWakeFollowUp
+        )
     }
 
     /**
@@ -1432,6 +2083,7 @@ object ListeningStateManager {
         chatCaptureAppContext = appCtx
         initRepository(appCtx)
         handsFreeRearmJob?.cancel()
+        resumeWakeStandbyJob?.cancel()
 
         if (!hasRecordAudioPermission(appCtx)) {
             _handsFreeVoiceMode.value = false
@@ -1439,9 +2091,10 @@ object ListeningStateManager {
             return
         }
 
+        TtsManager.stop()
         if (_listeningState.value == ListeningState.LISTENING) {
             pauseListening(appCtx)
-        } else if (_wakeStandbyActive.value) {
+        } else if (_wakeStandbyActive.value || AppPreferencesManager.wakeWordEnabled.value) {
             pauseWakeServiceForMicHandoff(appCtx)
         }
 
@@ -1480,6 +2133,9 @@ object ListeningStateManager {
 
     fun clearTranscript() {
         handsFreeRearmJob?.cancel()
+        resumeWakeStandbyJob?.cancel()
+        pendingAnswerFallbackJob?.cancel()
+        pendingAnswerFallbackJob = null
         chatTranscriptionJob?.cancel()
         chatVoiceCaptureManager?.cancelCapture()
         _handsFreeVoiceMode.value = false
@@ -1489,12 +2145,44 @@ object ListeningStateManager {
         _liveChatTurns.value = emptyList()
         _liveTranscriptHighlight.value = ChatTurnHighlightState.NEUTRAL
         _liveDoubtAlert.value = null
+        _latestDetectedDoubt.value = null
+        _latestClassification.value = null
+        _latestLearningGap.value = null
+        _latestAgentDecision.value = null
+        _latestInterventionId.value = null
+        _latestInterventionHelpful.value = null
+        _activeUnderstandingPrompt.value = null
+        _latestAssessmentEvaluation.value = null
         _threadDoubts.value = emptyList()
         _activeSessionId.value = null
         _pendingAnswerQuery.value = null
         _pendingNavigationRequest.value = null
+        HybridDoubtClassifier.clearDeduplicationHistory()
         resetSessionMetrics()
         updateUncertainty(0f, "Idle / Clear")
+    }
+
+    suspend fun clearAllIntelligenceAndPrivacyData(context: Context) {
+        val appCtx = context.applicationContext
+        withContext(Dispatchers.IO) {
+            val db = DoubtDatabase.getInstance(appCtx)
+            db.classroomDao().clearAllAggregatedDoubts()
+            db.classroomDao().clearAllClassroomSessions()
+            db.assessmentDao().clearAllResults()
+            db.interventionDao().clearAllInterventions()
+            db.learningProfileDao().clearAllEvidence()
+            db.learningProfileDao().clearAllMastery()
+            OfflineResponseCache.clearCache(appCtx)
+        }
+        withContext(Dispatchers.Main) {
+            _latestLearningGap.value = null
+            _latestAgentDecision.value = null
+            _latestInterventionId.value = null
+            _latestInterventionHelpful.value = null
+            _activeUnderstandingPrompt.value = null
+            _latestAssessmentEvaluation.value = null
+            _statusMessage.value = "Cleared classroom & personal learning analytics data."
+        }
     }
 
     /**
@@ -1753,7 +2441,8 @@ object ListeningStateManager {
     fun onUtteranceFinalized(
         utterance: String,
         context: Context,
-        isExplicitQuery: Boolean = false
+        isExplicitQuery: Boolean = false,
+        forceSpeakAloud: Boolean = false
     ) {
         val cleanText = utterance.trim()
         if (cleanText.isBlank()) return
@@ -1780,7 +2469,7 @@ object ListeningStateManager {
         updateUncertainty(utteranceIntensity)
 
         val turnId = turnIdGenerator.getAndIncrement()
-        val preliminaryState = if (isExplicitQuery || utteranceIntensity >= 0.45f) {
+        val preliminaryState = if (isExplicitQuery || utteranceIntensity >= AppPreferencesManager.doubtHighlightThreshold()) {
             ChatTurnHighlightState.UNCERTAIN_LIVE
         } else {
             ChatTurnHighlightState.NEUTRAL
@@ -1799,7 +2488,7 @@ object ListeningStateManager {
         }
         _liveChatTurns.value = updatedTurns
 
-        processSpeechForDoubt(cleanText, currentHistory, context, isExplicitQuery, turnId)
+        processSpeechForDoubt(cleanText, currentHistory, context, isExplicitQuery, turnId, forceSpeakAloud)
     }
 
     private fun updateChatTurnHighlight(
@@ -1834,7 +2523,8 @@ object ListeningStateManager {
         contextTurns: List<String>,
         context: Context,
         isExplicitQuery: Boolean = false,
-        turnId: Long = -1L
+        turnId: Long = -1L,
+        forceSpeakAloud: Boolean = false
     ) {
         scope.launch {
             _isAnalyzing.value = true
@@ -1867,6 +2557,19 @@ object ListeningStateManager {
                     _activeSessionId.value = currentSessionId
                 }
 
+                if (!isExplicitQuery && HybridDoubtClassifier.isDuplicateFragment(latestSpeech)) {
+                    if (turnId > 0L) {
+                        updateChatTurnHighlight(
+                            turnId = turnId,
+                            highlightState = ChatTurnHighlightState.NEUTRAL,
+                            uncertaintyScore = 0.1f
+                        )
+                    }
+                    _statusMessage.value = "Skipped duplicate transcript fragment."
+                    updateUncertainty(0.1f, "Duplicate Fragment Skipped")
+                    return@launch
+                }
+
                 // Trigger ContextAnalysisService to analyze transcript segments for subjects, topics, and verified answer
                 val result = contextAnalysisService.analyzeTranscriptSegment(
                     transcriptSegment = latestSpeech,
@@ -1877,6 +2580,15 @@ object ListeningStateManager {
                     explanationDepth = AppPreferencesManager.explanationDepth.value,
                     context = context
                 )
+                HybridDoubtClassifier.recordProcessedFragment(latestSpeech, wasDoubt = result.isDoubt)
+                val resolvedClassification = result.classification ?: HybridDoubtClassifier.buildClassification(
+                    segment = latestSpeech,
+                    surroundingContext = contextTurns,
+                    analysisResult = result,
+                    isExplicitQuery = isExplicitQuery,
+                    detectedLanguage = AppPreferencesManager.aiResponseLanguage.value
+                )
+                _latestClassification.value = resolvedClassification
                 if (result.isDoubt) {
                     val intensity = result.confidence.coerceIn(0.65f, 0.98f)
                     sessionIntensitySamples.add(intensity)
@@ -1893,6 +2605,83 @@ object ListeningStateManager {
                     val id = repo.saveDoubt(doubtItem)
                     val savedItem = doubtItem.copy(id = id)
                     OfflineResponseCache.cacheResult(context, AnswerEngineResult.fromDoubtItem(savedItem))
+
+                    val db = DoubtDatabase.getInstance(context.applicationContext)
+                    var detectedGap: LearningGapRecommendation? = null
+                    if (OperatingModeController.getCapabilities().trackPersonalLearnerProfile) {
+                        detectedGap = LearningGapDetector.recordDoubtAndDetectGap(
+                            classification = resolvedClassification,
+                            doubtId = id,
+                            sessionId = currentSessionId,
+                            conceptDao = db.conceptDao(),
+                            learningProfileDao = db.learningProfileDao()
+                        )
+                        if (detectedGap != null) {
+                            _latestLearningGap.value = detectedGap
+                        }
+                    }
+
+                    val targetConceptId = detectedGap?.targetConceptId ?: com.example.ai.KnowledgeGraphManager.matchConceptIds(
+                        queryOrTopic = "${resolvedClassification.mainConcept} ${resolvedClassification.topic}",
+                        extraConcepts = resolvedClassification.possiblePrerequisiteConcepts
+                    ).firstOrNull().orEmpty()
+                    val conceptMastery = if (targetConceptId.isNotBlank()) {
+                        db.learningProfileDao().getMasteryForConcept(targetConceptId)
+                    } else null
+                    val deviceLocked = isDeviceLocked(context)
+                    val agentDecision = AdaptiveLearningAgent.decideIntervention(
+                        classification = resolvedClassification,
+                        operatingMode = OperatingModeController.activeMode.value,
+                        learningGap = detectedGap,
+                        conceptMastery = conceptMastery,
+                        isDeviceLocked = deviceLocked,
+                        userExplicitlyRequested = isExplicitQuery,
+                        priorUnverifiedDoubtsCount = sessionDoubtCount
+                    )
+                    val executedIntervention = AgentExecutionManager.executeAndRecord(
+                        decision = agentDecision,
+                        doubtId = id,
+                        sessionId = currentSessionId,
+                        interventionDao = db.interventionDao()
+                    )
+                    _latestAgentDecision.value = executedIntervention.decision
+                    _latestInterventionId.value = executedIntervention.persistedRowId
+                    _latestInterventionHelpful.value = null
+                        if (executedIntervention.decision.selectedAction == AgentAction.TRIGGER_UNDERSTANDING_CHECK &&
+                        OperatingModeController.activeMode.value == OperatingMode.PERSONAL_LEARNING
+                    ) {
+                        _latestAssessmentEvaluation.value = null
+                        _activeUnderstandingPrompt.value = AssessmentQuestionGenerator.generateQuestion(
+                            conceptId = targetConceptId.ifBlank { LearningGapDetector.normalizeSlug(savedItem.topic) },
+                            conceptTitle = resolvedClassification.mainConcept.ifBlank { savedItem.topic },
+                            subject = savedItem.subject,
+                            fallbackKeywords = result.importantConcepts
+                        )
+                    }
+
+                    if (OperatingModeController.activeMode.value == OperatingMode.CLASSROOM_INTELLIGENCE &&
+                        OperatingModeController.classroomConsentGranted.value
+                    ) {
+                        withContext(Dispatchers.IO) {
+                            val classroomDao = db.classroomDao()
+                            val classroomRepo = ClassroomRepository(classroomDao)
+                            val existingClassroom = classroomDao.getLatestClassroomSessionOnce()
+                            val targetClassroomId = if (existingClassroom != null && existingClassroom.isActive) {
+                                existingClassroom.id
+                            } else {
+                                classroomRepo.startSession(
+                                    title = sessionTitle.ifBlank { "Classroom Intelligence Session" },
+                                    subject = savedItem.subject.ifBlank { "General Academic" },
+                                    consentConfirmed = true
+                                )
+                            }
+                            ClassroomInsightEngine.recordAnonymisedSignal(
+                                classroomSessionId = targetClassroomId,
+                                classification = resolvedClassification,
+                                classroomDao = classroomDao
+                            )
+                        }
+                    }
 
                     // Update active ConversationSession metrics in Room
                     val avgIntensity = sessionIntensitySamples.average().toFloat().coerceIn(0f, 1f)
@@ -1977,19 +2766,32 @@ object ListeningStateManager {
                         if (result.isAmbiguous) "High Ambiguity & Doubt" else "Significant Doubt Detected"
                     )
 
+                    val isMinimizedOrLocked = deviceLocked || !uiInForeground
                     if (AppPreferencesManager.notifySummaries.value) {
-                        NotificationHelper.showDoubtAnswerNotification(
-                            context = context,
-                            doubtId = id,
-                            topic = savedItem.topic,
-                            quickAnswer = savedItem.quickAnswer,
-                            doubtSnippet = savedItem.doubtSnippet
-                        )
+                        if (isMinimizedOrLocked) {
+                            NotificationHelper.showLockScreenDoubtPromptNotification(
+                                context = context,
+                                doubtId = id,
+                                topic = savedItem.topic,
+                                quickAnswer = savedItem.quickAnswer,
+                                doubtSnippet = savedItem.doubtSnippet,
+                                isDeviceLocked = deviceLocked
+                            )
+                        } else {
+                            NotificationHelper.showDoubtAnswerNotification(
+                                context = context,
+                                doubtId = id,
+                                topic = savedItem.topic,
+                                quickAnswer = savedItem.quickAnswer,
+                                doubtSnippet = savedItem.doubtSnippet
+                            )
+                        }
                     }
                     VibrationHelper.vibrateDoubtDetected(context)
 
-                    // Audibly read back the AI's analyzed response via TTS engine after doubt detection
-                    if (_autoReadAloud.value) {
+                    // When locked or minimized, ask the user via notification whether to display
+                    // the answer or read aloud instead of speaking unsolicited, unless the user explicitly requested "read aloud".
+                    if (forceSpeakAloud || (!isMinimizedOrLocked && _autoReadAloud.value && executedIntervention.decision.allowTtsAutoSpeak)) {
                         val spokenResponse = "${savedItem.topic}. ${savedItem.quickAnswer}"
                         TtsManager.speakAnswer(context, spokenResponse, id)
                     }
@@ -2029,8 +2831,47 @@ object ListeningStateManager {
                 }
                 if (isExplicitQuery && _handsFreeVoiceMode.value && hasRecordAudioPermission(context)) {
                     scheduleHandsFreeRearm(context)
+                } else if ((AppPreferencesManager.wakeWordEnabled.value && _wakeStandbyActive.value) ||
+                    _answerMicActive.value ||
+                    _listeningState.value == ListeningState.LISTENING
+                ) {
+                    resumeWakeStandbyIfIdle(context)
                 }
             }
+        }
+    }
+
+    /**
+     * Reads aloud a sensed doubt's answer in response to the user tapping "Read Aloud" on a
+     * lock-screen notification, even while the device stays locked.
+     */
+    suspend fun readDoubtAloudFromNotification(
+        context: Context,
+        doubtId: Long,
+        fallbackTopic: String = "",
+        fallbackAnswer: String = ""
+    ) {
+        val appCtx = context.applicationContext
+        val resolvedDoubt = if (doubtId > 0L) {
+            runCatching { getRepository(appCtx).getDoubtById(doubtId) }.getOrNull()
+                ?: _latestDetectedDoubt.value?.takeIf { it.id == doubtId }
+        } else {
+            _latestDetectedDoubt.value
+        }
+
+        val topic = resolvedDoubt?.topic?.takeIf { it.isNotBlank() } ?: fallbackTopic
+        val answer = resolvedDoubt?.quickAnswer?.takeIf { it.isNotBlank() } ?: fallbackAnswer
+        val spoken = listOf(topic, answer).filter { it.isNotBlank() }.joinToString(". ")
+        if (spoken.isBlank()) return
+
+        _statusMessage.value = "Reading answer aloud for: $topic"
+        withContext(Dispatchers.Main) {
+            TtsManager.speakAnswer(
+                context = appCtx,
+                text = spoken,
+                doubtId = doubtId.takeIf { it > 0L },
+                forceRestart = true
+            )
         }
     }
 
@@ -2235,7 +3076,8 @@ object ListeningStateManager {
                     doubt = doubt,
                     userClarification = userClarification,
                     style = style,
-                    factCheckingMode = isFactChecking
+                    factCheckingMode = isFactChecking,
+                    aiPersonaPrompt = AppPreferencesManager.activePersonaInstruction()
                 )
 
                 val existingSources = doubt.getVerificationSources()

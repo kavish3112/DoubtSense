@@ -297,7 +297,8 @@ class AnswerEngine(
         capturedViaVoice: Boolean = false,
         responseLanguage: String = "English",
         explanationDepth: String = "Balanced",
-        context: Context? = null
+        context: Context? = null,
+        aiPersonaPrompt: String = com.example.util.AppPreferencesManager.activePersonaInstruction()
     ): AnswerEngineResult = withContext(Dispatchers.IO) {
         val cleanQuery = query.trim()
         require(cleanQuery.isNotBlank()) { "Please speak or type a question to answer." }
@@ -310,7 +311,8 @@ class AnswerEngine(
                 isExplicitDoubtQuery = true,
                 responseLanguage = responseLanguage,
                 explanationDepth = explanationDepth,
-                context = context
+                context = context,
+                aiPersonaPrompt = aiPersonaPrompt
             )
 
         buildAnswerFromAnalysis(
@@ -334,6 +336,7 @@ class AnswerEngine(
         capturedViaVoice: Boolean = false,
         responseLanguage: String = "English",
         explanationDepth: String = "Balanced",
+        aiPersonaPrompt: String = com.example.util.AppPreferencesManager.activePersonaInstruction(),
         onPartialText: (String) -> Unit
     ): AnswerEngineResult = withContext(Dispatchers.IO) {
         val cleanQuery = query.trim()
@@ -347,7 +350,8 @@ class AnswerEngine(
                 factCheckingMode = factCheckingMode,
                 capturedViaVoice = capturedViaVoice,
                 responseLanguage = responseLanguage,
-                explanationDepth = explanationDepth
+                explanationDepth = explanationDepth,
+                aiPersonaPrompt = aiPersonaPrompt
             )
             emitTextProgressively(result.detailedAnswer, onPartialText)
             return@withContext result
@@ -363,6 +367,11 @@ class AnswerEngine(
         } else {
             ""
         }
+        val personaDirective = if (aiPersonaPrompt.isNotBlank()) {
+            "AI Persona Directive: $aiPersonaPrompt\n"
+        } else {
+            ""
+        }
         val depthDirective = when {
             explanationDepth.equals("Concise", ignoreCase = true) ->
                 "Depth: CONCISE — keep the explanation brief (1-2 crisp sentences plus 3 short takeaways)."
@@ -372,11 +381,11 @@ class AnswerEngine(
                 "Depth: BALANCED — crisp 2-sentence summary plus clear step-by-step breakdown and worked example."
         }
         val prompt = """
-            $contextBlock${languageDirective}$depthDirective
+            $contextBlock${languageDirective}${personaDirective}$depthDirective
             Question: "$cleanQuery"
             Provide:
             1) A crisp direct answer first.
-            2) A clear breakdown with an example/analogy suited to the requested depth.
+            2) A clear breakdown with an example/analogy suited to the requested depth and persona.
             3) Finally, on a single trailing line: FOLLOW_UPS: question1 | question2 | question3
         """.trimIndent()
 

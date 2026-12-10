@@ -57,6 +57,7 @@ import com.example.service.ListeningStateManager
 import com.example.service.VoiceRouteTarget
 import com.example.ui.screens.AnswerEngineScreen
 import com.example.ui.screens.CategoryDashboardScreen
+import com.example.ui.screens.ClassroomDashboardScreen
 import com.example.ui.screens.DashboardScreen
 import com.example.ui.screens.HistoryScreen
 import com.example.ui.screens.RealtimeDoubtHighlightScreen
@@ -68,6 +69,27 @@ import com.example.util.DocumentExportHelper
 import com.example.util.ExportDocumentFormat
 import com.example.util.ShareHelper
 import com.example.util.VoiceTargetSection
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.sizeIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.LockOpen
+import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.ui.res.stringResource
+import com.example.R
+import com.example.data.model.DoubtItem
+import com.example.util.TtsManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -97,6 +119,8 @@ fun DoubtSenseApp(
     autoStartVoiceTrigger: Int = 0,
     wakeWordTrigger: Int = 0,
     wakeTargetDestination: AppDestination? = null,
+    displayLockedAnswerDoubtId: Long? = null,
+    displayLockedAnswerTrigger: Int = 0,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -106,8 +130,10 @@ fun DoubtSenseApp(
     var selectedTagFilter by remember { mutableStateOf<String?>(null) }
     var showFabExportMenu by remember { mutableStateOf(false) }
     var showRealtimeHighlighter by remember { mutableStateOf(false) }
+    var showClassroomDashboard by remember { mutableStateOf(false) }
     var revisitedAnswerResult by remember { mutableStateOf<AnswerEngineResult?>(null) }
     var revisitTrigger by remember { mutableIntStateOf(0) }
+    var lockedAnswerModalDoubt by remember { mutableStateOf<DoubtItem?>(null) }
 
     val pendingNavRequest by ListeningStateManager.pendingNavigationRequest.collectAsState()
     val repository = remember { ListeningStateManager.getRepository(context) }
@@ -235,8 +261,26 @@ fun DoubtSenseApp(
         ListeningStateManager.consumePendingNavigation(req.id)
     }
 
-    // BackHandler to exit Real-Time Doubt Highlighter or return to Live Sense conversation view
-    if (showRealtimeHighlighter && currentDestination == AppDestination.CONVERSATION) {
+    LaunchedEffect(displayLockedAnswerTrigger, displayLockedAnswerDoubtId) {
+        val id = displayLockedAnswerDoubtId
+        if (displayLockedAnswerTrigger > 0 && id != null && id > 0L) {
+            val loaded = withContext(Dispatchers.IO) {
+                repository.getDoubtById(id)
+            } ?: ListeningStateManager.latestDetectedDoubt.value?.takeIf { it.id == id }
+            if (loaded != null) {
+                focusedDoubtId = id
+                currentDestination = AppDestination.HISTORY
+                lockedAnswerModalDoubt = loaded
+            }
+        }
+    }
+
+    // BackHandler to exit Classroom Dashboard, Real-Time Doubt Highlighter, or return to Live Sense conversation view
+    if (showClassroomDashboard && currentDestination == AppDestination.CONVERSATION) {
+        BackHandler {
+            showClassroomDashboard = false
+        }
+    } else if (showRealtimeHighlighter && currentDestination == AppDestination.CONVERSATION) {
         BackHandler {
             showRealtimeHighlighter = false
         }
@@ -249,7 +293,7 @@ fun DoubtSenseApp(
     Scaffold(
         contentWindowInsets = WindowInsets.safeDrawing,
         floatingActionButton = {
-            if (currentDestination == AppDestination.CONVERSATION && !showRealtimeHighlighter) {
+            if (currentDestination == AppDestination.CONVERSATION && !showRealtimeHighlighter && !showClassroomDashboard) {
                 Box {
                     ExtendedFloatingActionButton(
                         onClick = { showFabExportMenu = true },
@@ -377,6 +421,7 @@ fun DoubtSenseApp(
                         selected = isSelected,
                         onClick = {
                             showRealtimeHighlighter = false
+                            showClassroomDashboard = false
                             if (destination != AppDestination.HISTORY) {
                                 selectedCategoryFilter = null
                                 selectedTagFilter = null
@@ -419,22 +464,33 @@ fun DoubtSenseApp(
         ) { destination ->
             when (destination) {
                 AppDestination.CONVERSATION -> {
-                    if (showRealtimeHighlighter) {
-                        RealtimeDoubtHighlightScreen(
-                            onBack = { showRealtimeHighlighter = false }
-                        )
-                    } else {
-                        DashboardScreen(
-                            onNavigateToHistory = {
-                                currentDestination = AppDestination.HISTORY
-                            },
-                            onNavigateToSettings = {
-                                currentDestination = AppDestination.SETTINGS
-                            },
-                            onOpenRealtimeHighlighter = {
-                                showRealtimeHighlighter = true
-                            }
-                        )
+                    when {
+                        showClassroomDashboard -> {
+                            ClassroomDashboardScreen(
+                                onBack = { showClassroomDashboard = false }
+                            )
+                        }
+                        showRealtimeHighlighter -> {
+                            RealtimeDoubtHighlightScreen(
+                                onBack = { showRealtimeHighlighter = false }
+                            )
+                        }
+                        else -> {
+                            DashboardScreen(
+                                onNavigateToHistory = {
+                                    currentDestination = AppDestination.HISTORY
+                                },
+                                onNavigateToSettings = {
+                                    currentDestination = AppDestination.SETTINGS
+                                },
+                                onOpenRealtimeHighlighter = {
+                                    showRealtimeHighlighter = true
+                                },
+                                onOpenClassroomDashboard = {
+                                    showClassroomDashboard = true
+                                }
+                            )
+                        }
                     }
                 }
                 AppDestination.ANSWER_ENGINE -> {
@@ -497,5 +553,138 @@ fun DoubtSenseApp(
                 }
             }
         }
+    }
+
+    lockedAnswerModalDoubt?.let { doubt ->
+        val isSpeakingThisDoubt by TtsManager.isSpeaking.collectAsState()
+        val speakingDoubtId by TtsManager.currentlySpeakingDoubtId.collectAsState()
+        val isPlaying = isSpeakingThisDoubt && speakingDoubtId == doubt.id
+
+        AlertDialog(
+            onDismissRequest = { lockedAnswerModalDoubt = null },
+            modifier = Modifier.testTag("locked_screen_answer_dialog"),
+            icon = {
+                Icon(
+                    imageVector = Icons.Default.LockOpen,
+                    contentDescription = stringResource(R.string.lock_answer_badge),
+                    tint = MaterialTheme.colorScheme.primary
+                )
+            },
+            title = {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        shape = MaterialTheme.shapes.small
+                    ) {
+                        Text(
+                            text = "${stringResource(R.string.lock_answer_badge)} • ${doubt.subject}",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                        )
+                    }
+                    Text(
+                        text = doubt.topic,
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 360.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = stringResource(R.string.lock_answer_sensed_doubt_label),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = "\"${doubt.doubtSnippet}\"",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = stringResource(R.string.lock_answer_quick_label),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = doubt.quickAnswer,
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    if (doubt.detailedAnswer.isNotBlank() && doubt.detailedAnswer != doubt.quickAnswer) {
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = stringResource(R.string.lock_answer_detailed_label),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = doubt.detailedAnswer,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        if (isPlaying) {
+                            TtsManager.stop()
+                        } else {
+                            TtsManager.speakAnswer(
+                                context = context,
+                                text = "${doubt.topic}. ${doubt.quickAnswer}",
+                                doubtId = doubt.id,
+                                forceRestart = true
+                            )
+                        }
+                    },
+                    modifier = Modifier
+                        .sizeIn(minHeight = 48.dp)
+                        .testTag("locked_answer_read_aloud_button")
+                ) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Icon(
+                            imageVector = if (isPlaying) Icons.Default.Stop else Icons.AutoMirrored.Filled.VolumeUp,
+                            contentDescription = if (isPlaying) {
+                                stringResource(R.string.lock_answer_stop_audio_button)
+                            } else {
+                                stringResource(R.string.lock_answer_read_aloud_button)
+                            }
+                        )
+                        Text(
+                            text = if (isPlaying) {
+                                stringResource(R.string.lock_answer_stop_audio_button)
+                            } else {
+                                stringResource(R.string.lock_answer_read_aloud_button)
+                            }
+                        )
+                    }
+                }
+            },
+            dismissButton = {
+                OutlinedButton(
+                    onClick = { lockedAnswerModalDoubt = null },
+                    modifier = Modifier
+                        .sizeIn(minHeight = 48.dp)
+                        .testTag("locked_answer_close_button")
+                ) {
+                    Text(stringResource(R.string.lock_answer_close_button))
+                }
+            }
+        )
     }
 }

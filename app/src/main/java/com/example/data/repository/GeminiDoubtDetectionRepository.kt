@@ -164,6 +164,19 @@ class FirebaseAiDoubtClient : GeminiDoubtModelClient {
             "clarificationQuestions" to Schema.array(
                 items = Schema.string(),
                 description = "Exactly 3 targeted clarification questions based on your analysis of the detected doubt so the user can tap one to immediately ask for deeper context."
+            ),
+            "doubtCategory" to Schema.string(
+                description = "Category: Direct question, Indirect doubt, Conceptual confusion, Clarification request, Possible misconception, Missing prerequisite, Request for an example, or Ordinary conversation requiring no intervention."
+            ),
+            "mainConcept" to Schema.string(
+                description = "Primary concept needed to resolve this doubt."
+            ),
+            "possiblePrerequisiteConcepts" to Schema.array(
+                items = Schema.string(),
+                description = "Foundational prerequisite concepts that help understand mainConcept."
+            ),
+            "recommendedNextAction" to Schema.string(
+                description = "Suggested pedagogical next action such as explaining prerequisite first or providing worked example."
             )
         ),
         optionalProperties = listOf(
@@ -172,7 +185,11 @@ class FirebaseAiDoubtClient : GeminiDoubtModelClient {
             "verificationSources",
             "smartReplies",
             "flaggedSegments",
-            "clarificationQuestions"
+            "clarificationQuestions",
+            "doubtCategory",
+            "mainConcept",
+            "possiblePrerequisiteConcepts",
+            "recommendedNextAction"
         )
     )
 
@@ -302,15 +319,25 @@ class GeminiDoubtDetectionRepository(
         factCheckingMode: Boolean = false,
         isExplicitDoubtQuery: Boolean = false,
         responseLanguage: String = "English",
-        explanationDepth: String = "Balanced"
+        explanationDepth: String = "Balanced",
+        aiPersonaPrompt: String = com.example.util.AppPreferencesManager.activePersonaInstruction()
     ): ContextAnalysisResult = withContext(Dispatchers.IO) {
         val trimmedSegment = transcriptSegment.trim()
         if (trimmedSegment.length < 3) {
             return@withContext ContextAnalysisService.createNonDoubtResult(trimmedSegment)
         }
 
+        if (!isExplicitDoubtQuery &&
+            OfflineKnowledgeBase.isPrivateOrPersonalConversation(trimmedSegment, surroundingContext)
+        ) {
+            return@withContext ContextAnalysisService.createNonDoubtResult(trimmedSegment)
+        }
+
         val looksLikeDoubt = isExplicitDoubtQuery ||
-            OfflineKnowledgeBase.isLikelyDoubtOrQuestion(trimmedSegment)
+            OfflineKnowledgeBase.isLikelyDoubtOrQuestion(
+                segment = trimmedSegment,
+                surroundingContext = surroundingContext
+            )
 
         if (looksLikeDoubt || factCheckingMode) {
             val groundedPrompt = ContextAnalysisService.buildAnalysisPrompt(
@@ -320,7 +347,8 @@ class GeminiDoubtDetectionRepository(
                 includeJsonSchemaHint = true,
                 isExplicitDoubtQuery = isExplicitDoubtQuery,
                 responseLanguage = responseLanguage,
-                explanationDepth = explanationDepth
+                explanationDepth = explanationDepth,
+                aiPersonaPrompt = aiPersonaPrompt
             )
             val groundedOutput = try {
                 runWithTransientFailover(
@@ -366,7 +394,8 @@ class GeminiDoubtDetectionRepository(
             includeJsonSchemaHint = false,
             isExplicitDoubtQuery = isExplicitDoubtQuery,
             responseLanguage = responseLanguage,
-            explanationDepth = explanationDepth
+            explanationDepth = explanationDepth,
+            aiPersonaPrompt = aiPersonaPrompt
         )
         val structuredOutput = runWithTransientFailover(
             primaryBlock = { modelClient.streamStructuredJson(structuredPrompt) },
@@ -402,7 +431,8 @@ class GeminiDoubtDetectionRepository(
                 includeJsonSchemaHint = true,
                 isExplicitDoubtQuery = true,
                 responseLanguage = responseLanguage,
-                explanationDepth = explanationDepth
+                explanationDepth = explanationDepth,
+                aiPersonaPrompt = aiPersonaPrompt
             )
             val upgraded = try {
                 val upgradeOut = withTimeout(primaryTimeoutMs) {
@@ -446,7 +476,8 @@ class GeminiDoubtDetectionRepository(
         isExplicitDoubtQuery: Boolean = false,
         responseLanguage: String = "English",
         explanationDepth: String = "Balanced",
-        context: Context? = null
+        context: Context? = null,
+        aiPersonaPrompt: String = com.example.util.AppPreferencesManager.activePersonaInstruction()
     ): ContextAnalysisResult = withContext(Dispatchers.IO) {
         val trimmedSegment = transcriptSegment.trim()
         if (trimmedSegment.length < 3) {
@@ -472,7 +503,8 @@ class GeminiDoubtDetectionRepository(
                 factCheckingMode = factCheckingMode,
                 isExplicitDoubtQuery = isExplicitDoubtQuery,
                 responseLanguage = responseLanguage,
-                explanationDepth = explanationDepth
+                explanationDepth = explanationDepth,
+                aiPersonaPrompt = aiPersonaPrompt
             )
         } catch (e: TimeoutCancellationException) {
             safeLogE("Gemini doubt detection timed out across primary and fallback models", e)

@@ -42,6 +42,8 @@ class MainActivity : ComponentActivity() {
         const val EXTRA_WAKE_INLINE_QUERY = "extra_wake_inline_query"
         const val EXTRA_WAKE_TARGET_SECTION = "extra_wake_target_section"
         const val EXTRA_WAKE_FROM_LOCKED = "extra_wake_from_locked"
+        const val EXTRA_DISPLAY_LOCKED_ANSWER = "extra_display_locked_answer"
+        const val EXTRA_RESUME_WAKE_STANDBY = "extra_resume_wake_standby"
     }
 
     private var targetDoubtId by mutableStateOf<Long?>(null)
@@ -51,6 +53,8 @@ class MainActivity : ComponentActivity() {
     private var autoStartVoiceTrigger by mutableIntStateOf(0)
     private var wakeWordTrigger by mutableIntStateOf(0)
     private var wakeTargetDestination by mutableStateOf<AppDestination?>(null)
+    private var displayLockedAnswerDoubtId by mutableStateOf<Long?>(null)
+    private var displayLockedAnswerTrigger by mutableIntStateOf(0)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -89,11 +93,23 @@ class MainActivity : ComponentActivity() {
                         shortcutTrigger = shortcutTrigger,
                         autoStartVoiceTrigger = autoStartVoiceTrigger,
                         wakeWordTrigger = wakeWordTrigger,
-                        wakeTargetDestination = wakeTargetDestination
+                        wakeTargetDestination = wakeTargetDestination,
+                        displayLockedAnswerDoubtId = displayLockedAnswerDoubtId,
+                        displayLockedAnswerTrigger = displayLockedAnswerTrigger
                     )
                 }
             }
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        ListeningStateManager.setUiInForeground(true)
+    }
+
+    override fun onStop() {
+        ListeningStateManager.setUiInForeground(false)
+        super.onStop()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -177,20 +193,42 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        val lockScreenAllowed = AppPreferencesManager.lockScreenAccessEnabled.value
+        val displayLockedAnswer = intent?.getBooleanExtra(EXTRA_DISPLAY_LOCKED_ANSWER, false) == true
+        if (displayLockedAnswer && doubtId > 0L) {
+            NotificationHelper.cancelDoubtNotification(this, doubtId)
+            displayLockedAnswerDoubtId = doubtId
+            displayLockedAnswerTrigger++
+        }
+
+        val resumeWakeStandby = intent?.getBooleanExtra(EXTRA_RESUME_WAKE_STANDBY, false) == true
+        if (resumeWakeStandby) {
+            AppPreferencesManager.setWakeWordEnabled(this, true)
+            if (ListeningStateManager.hasRecordAudioPermission(this)) {
+                ListeningStateManager.startWakeWordStandby(this)
+            }
+        }
+
+        val lockScreenAllowed = AppPreferencesManager.lockScreenAccessEnabled.value || displayLockedAnswer
         val hasActiveLockMicOrWake = AppPreferencesManager.wakeWordEnabled.value ||
             ListeningStateManager.answerMicActive.value ||
             ListeningStateManager.listeningState.value != ListeningState.IDLE ||
-            isWakeTriggered
+            isWakeTriggered ||
+            displayLockedAnswer
         val fromLocked = intent?.getBooleanExtra(EXTRA_WAKE_FROM_LOCKED, false) == true
         applyLockScreenVisibility(
             allowWhenLocked = lockScreenAllowed && hasActiveLockMicOrWake,
-            turnScreenOnNow = lockScreenAllowed && (isWakeTriggered || fromLocked)
+            turnScreenOnNow = lockScreenAllowed && (isWakeTriggered || fromLocked || displayLockedAnswer)
         )
     }
 
     override fun onDestroy() {
-        com.example.util.TtsManager.shutdown()
+        ListeningStateManager.setUiInForeground(false)
+        val keepTtsAlive = isChangingConfigurations ||
+            ListeningStateManager.isBackgroundServiceNeeded() ||
+            com.example.util.TtsManager.isSpeaking.value
+        if (!keepTtsAlive) {
+            com.example.util.TtsManager.shutdown()
+        }
         super.onDestroy()
     }
 }

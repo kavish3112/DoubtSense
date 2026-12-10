@@ -224,6 +224,21 @@ fun AnswerEngineScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { }
+
+    fun ensureNotificationPermissionPrompted() {
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU &&
+            androidx.core.content.ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) != android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+
     val audioPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
@@ -232,6 +247,7 @@ fun AnswerEngineScreen(
                 pendingContinuousMicPermission -> {
                     pendingContinuousMicPermission = false
                     pendingDirectRecordingPermission = false
+                    ensureNotificationPermissionPrompted()
                     ListeningStateManager.startAnswerSectionListening(context)
                 }
                 pendingDirectRecordingPermission -> {
@@ -264,7 +280,11 @@ fun AnswerEngineScreen(
     LaunchedEffect(pendingAnswerQuery?.id) {
         val req = pendingAnswerQuery ?: return@LaunchedEffect
         ListeningStateManager.consumePendingAnswerQuery(req.id)
-        viewModel.submitQueryToAnswerEngine(req.query, capturedViaVoice = req.capturedViaVoice)
+        viewModel.submitQueryToAnswerEngine(
+            query = req.query,
+            capturedViaVoice = req.capturedViaVoice,
+            forceSpeakAloud = req.forceSpeakAloud
+        )
     }
 
     LaunchedEffect(autoStartVoiceTrigger) {
@@ -625,6 +645,7 @@ fun AnswerEngineScreen(
                                     } else if (!isBusy) {
                                         if (viewModel.hasRecordPermission()) {
                                             if (listeningCaptureMode == ListeningCaptureMode.CONTINUOUS_LISTENING) {
+                                                ensureNotificationPermissionPrompted()
                                                 ListeningStateManager.startAnswerSectionListening(context)
                                             } else {
                                                 viewModel.startMicrophoneCapture()
@@ -1054,6 +1075,7 @@ fun AnswerEngineScreen(
                                         onCheckedChange = { enable ->
                                             if (enable) {
                                                 if (viewModel.hasRecordPermission()) {
+                                                    ensureNotificationPermissionPrompted()
                                                     ListeningStateManager.startAnswerSectionListening(context)
                                                 } else {
                                                     pendingContinuousMicPermission = true

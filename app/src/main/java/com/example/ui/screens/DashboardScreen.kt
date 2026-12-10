@@ -141,10 +141,15 @@ import com.example.service.ChatVoiceInputState
 import com.example.service.ListeningState
 import com.example.service.ListeningStateManager
 import com.example.service.LiveChatTurn
+import com.example.ai.OperatingModeController
+import com.example.ui.components.AgentExplanationCard
 import com.example.ui.components.ClarificationQuestionsPanel
 import com.example.ui.components.DoubtCard
+import com.example.ui.components.LearningGapRecommendationCard
+import com.example.ui.components.OperatingModeSelectorCard
 import com.example.ui.components.ThreadDoubtsSummaryPanel
 import com.example.ui.components.UncertaintyGauge
+import com.example.ui.components.UnderstandingCheckCard
 import com.example.ui.components.WakeWordLiveBadge
 import com.example.ui.components.WakeWordPulseOrb
 import com.example.ui.components.WaveformVisualizer
@@ -176,6 +181,7 @@ fun DashboardScreen(
     onNavigateToHistory: () -> Unit,
     onNavigateToSettings: () -> Unit = {},
     onOpenRealtimeHighlighter: () -> Unit = {},
+    onOpenClassroomDashboard: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -212,6 +218,15 @@ fun DashboardScreen(
     val wakeStandbyActive by ListeningStateManager.wakeStandbyActive.collectAsState()
     val answerMicActive by ListeningStateManager.answerMicActive.collectAsState()
     val wakeActivationBanner by ListeningStateManager.wakeActivationBanner.collectAsState()
+    val operatingMode by OperatingModeController.activeMode.collectAsState()
+    val conversationScope by OperatingModeController.conversationScope.collectAsState()
+    val universalConsentGranted by OperatingModeController.universalConsentGranted.collectAsState()
+    val classroomConsentGranted by OperatingModeController.classroomConsentGranted.collectAsState()
+    val latestLearningGap by ListeningStateManager.latestLearningGap.collectAsState()
+    val latestAgentDecision by ListeningStateManager.latestAgentDecision.collectAsState()
+    val latestInterventionHelpful by ListeningStateManager.latestInterventionHelpful.collectAsState()
+    val activeUnderstandingPrompt by ListeningStateManager.activeUnderstandingPrompt.collectAsState()
+    val latestAssessmentEvaluation by ListeningStateManager.latestAssessmentEvaluation.collectAsState()
 
     var manualInputText by remember { mutableStateOf("") }
     var pendingHandsFreeActivation by remember { mutableStateOf(false) }
@@ -231,6 +246,7 @@ fun DashboardScreen(
         }
     }
 
+    val coroutineScope = rememberCoroutineScope()
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner, context) {
         val observer = LifecycleEventObserver { _, event ->
@@ -238,7 +254,12 @@ fun DashboardScreen(
                 hasMicPermission = ListeningStateManager.hasRecordAudioPermission(context)
                 ListeningStateManager.refreshChatMicPermissionState(context)
                 ListeningStateManager.refreshWakePowerPolicy(context)
-                isSystemPowerSaveMode = BatteryMonitor.getBatteryStatus(context).isPowerSaveMode
+                coroutineScope.launch {
+                    val powerSave = withContext(Dispatchers.IO) {
+                        BatteryMonitor.getBatteryStatus(context).isPowerSaveMode
+                    }
+                    isSystemPowerSaveMode = powerSave
+                }
                 if (AppPreferencesManager.wakeWordEnabled.value &&
                     ListeningStateManager.hasRecordAudioPermission(context) &&
                     ListeningStateManager.listeningState.value == ListeningState.IDLE &&
@@ -252,8 +273,21 @@ fun DashboardScreen(
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { }
 
-    val coroutineScope = rememberCoroutineScope()
+    fun ensureNotificationPermissionPrompted() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) { permissions ->
@@ -732,6 +766,7 @@ fun DashboardScreen(
                                 ListeningStateManager.stopWakeWordStandby(context)
                             } else {
                                 if (ListeningStateManager.hasRecordAudioPermission(context)) {
+                                    ensureNotificationPermissionPrompted()
                                     AppPreferencesManager.setWakeWordEnabled(context, true)
                                     ListeningStateManager.startWakeWordStandby(context)
                                 } else {
@@ -855,6 +890,23 @@ fun DashboardScreen(
                     }
                 }
             }
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            OperatingModeSelectorCard(
+                activeMode = operatingMode,
+                conversationScope = conversationScope,
+                universalConsentGranted = universalConsentGranted,
+                classroomConsentGranted = classroomConsentGranted,
+                isMicListening = listeningState == ListeningState.LISTENING ||
+                    listeningState == ListeningState.PROCESSING ||
+                    chatVoiceState is ChatVoiceInputState.Recording,
+                onSelectMode = { mode -> ListeningStateManager.selectOperatingMode(context, mode) },
+                onSelectConversationScope = { scope -> ListeningStateManager.selectConversationScope(context, scope) },
+                onToggleUniversalConsent = { granted -> ListeningStateManager.setUniversalConsentGranted(context, granted) },
+                onToggleClassroomConsent = { granted -> ListeningStateManager.setClassroomConsentGranted(context, granted) },
+                onOpenClassroomDashboard = onOpenClassroomDashboard
+            )
 
             AnimatedVisibility(
                 visible = wakeActivationBanner != null,
@@ -1003,6 +1055,7 @@ fun DashboardScreen(
                                         val grantedNow = ListeningStateManager.hasRecordAudioPermission(context)
                                         hasMicPermission = grantedNow
                                         if (grantedNow) {
+                                            ensureNotificationPermissionPrompted()
                                             ListeningStateManager.startListening(context)
                                         } else {
                                             val permissionsToRequest = mutableListOf(Manifest.permission.RECORD_AUDIO)
@@ -1408,6 +1461,67 @@ fun DashboardScreen(
                                     }
                                 }
                             }
+                        }
+                    }
+
+                    AnimatedVisibility(
+                        visible = latestLearningGap != null,
+                        enter = fadeIn() + expandVertically(),
+                        exit = fadeOut() + shrinkVertically()
+                    ) {
+                        latestLearningGap?.let { gap ->
+                            LearningGapRecommendationCard(
+                                recommendation = gap,
+                                isBusy = isAnalyzing,
+                                onReviewPrerequisite = {
+                                    ListeningStateManager.reviewPrerequisiteConcept(gap, context)
+                                },
+                                onDismiss = {
+                                    ListeningStateManager.dismissLearningGap()
+                                },
+                                modifier = Modifier.padding(top = 8.dp)
+                            )
+                        }
+                    }
+
+                    AnimatedVisibility(
+                        visible = latestAgentDecision != null &&
+                            latestAgentDecision?.selectedAction != com.example.ai.AgentAction.NO_ACTION,
+                        enter = fadeIn() + expandVertically(),
+                        exit = fadeOut() + shrinkVertically()
+                    ) {
+                        latestAgentDecision?.let { decision ->
+                            AgentExplanationCard(
+                                decision = decision,
+                                helpfulVote = latestInterventionHelpful,
+                                onVoteHelpful = { helpful ->
+                                    ListeningStateManager.markLatestInterventionHelpful(context, helpful)
+                                },
+                                onStartUnderstandingCheck = {
+                                    ListeningStateManager.startUnderstandingCheckForLatest()
+                                },
+                                modifier = Modifier.padding(top = 8.dp)
+                            )
+                        }
+                    }
+
+                    AnimatedVisibility(
+                        visible = activeUnderstandingPrompt != null,
+                        enter = fadeIn() + expandVertically(),
+                        exit = fadeOut() + shrinkVertically()
+                    ) {
+                        activeUnderstandingPrompt?.let { prompt ->
+                            UnderstandingCheckCard(
+                                prompt = prompt,
+                                evaluation = latestAssessmentEvaluation,
+                                onSubmitResponse = { response ->
+                                    ListeningStateManager.submitUnderstandingResponse(context, response)
+                                },
+                                onDismiss = {
+                                    ListeningStateManager.dismissUnderstandingCheck()
+                                },
+                                modifier = Modifier.padding(top = 8.dp)
+                            )
                         }
                     }
 

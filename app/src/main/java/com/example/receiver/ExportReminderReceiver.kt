@@ -4,6 +4,8 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.util.Log
+import com.example.service.ListeningStateManager
+import com.example.util.AppPreferencesManager
 import com.example.util.ExportReminderManager
 import com.example.util.NotificationHelper
 import kotlinx.coroutines.CoroutineScope
@@ -14,8 +16,8 @@ import kotlinx.coroutines.launch
 private const val TAG = "ExportReminderReceiver"
 
 /**
- * Receives periodic background alarm checks, snooze actions, and device boot broadcasts
- * to keep export reminder notifications active and up to date.
+ * Receives periodic background alarm checks, snooze actions, package replacements, and device
+ * boot broadcasts to keep export reminders and hands-free wake-word standby active.
  */
 class ExportReminderReceiver : BroadcastReceiver() {
 
@@ -24,9 +26,12 @@ class ExportReminderReceiver : BroadcastReceiver() {
         Log.d(TAG, "Received broadcast action: $action")
 
         when (action) {
-            Intent.ACTION_BOOT_COMPLETED -> {
+            Intent.ACTION_BOOT_COMPLETED,
+            Intent.ACTION_MY_PACKAGE_REPLACED -> {
+                AppPreferencesManager.ensureInitialized(context)
                 ExportReminderManager.init(context)
                 ExportReminderManager.schedulePeriodicCheck(context)
+                ListeningStateManager.resumeWakeStandbyAfterBoot(context)
             }
 
             ACTION_SNOOZE_EXPORT_REMINDER -> {
